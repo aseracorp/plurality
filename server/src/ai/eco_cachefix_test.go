@@ -251,9 +251,12 @@ func TestEcoWindowPolicyIsDenominatedInTheWindow(t *testing.T) {
 		t.Fatalf("trigger %d exceeds the window headroom %d — compaction could never keep the request inside the window",
 			trigger, 262_144-guardReplyReserve)
 	}
-	if target <= cfgTarget {
-		t.Fatalf("on a 262144-token window the fold target must be RAISED above the configured %d (got %d) — "+
-			"folding toward 50000 discards ~100K tokens of context the window has room for", cfgTarget, target)
+	if target != cfgTarget {
+		t.Fatalf("on a 262144-token window the fold target must be the CONFIGURED %d, got %d — "+
+			"the trigger is a statement about WHEN to act, which the window sizes; the target is a statement "+
+			"about how much context the operator wants to KEEP, and the window does not overrule it. Raising "+
+			"it also raises the fold's hysteresis floor (a percentage of the target), which refuses folds.",
+			cfgTarget, target)
 	}
 	if target >= trigger {
 		t.Fatalf("target %d >= trigger %d: the fold has nothing to remove and every fold is refused, "+
