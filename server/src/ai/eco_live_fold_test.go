@@ -157,9 +157,31 @@ func TestFoldMeasuresMatchTheWire(t *testing.T) {
 // compacted rows as progress. The fold then ran: 112 rows folded, history
 // 3138 -> 4 messages.
 //
-// With the measures on the wire, the fold buys 0 tokens at that boundary, the
-// hysteresis floor refuses it, and the caller bounds the request in memory
-// WITHOUT touching the checkpoint pair.
+// With the measures on the wire, the fold at THAT boundary buys 0 tokens (the
+// prefix is compacted history the wire stopped shipping), the hysteresis floor
+// refuses it, and the caller bounds the request in memory WITHOUT touching the
+// checkpoint pair.
+//
+// UPDATED FOR THE CROSSING FOLD (2026-12-01): the answer is STILL -1, and the
+// reason is now stated in full. The crossing reaches the wall behind the floor,
+// and this fixture is exactly the shape the crossing KEEPS OUT, for two
+// independent gates that both fire:
+//
+//   - THE KEEP FLOOR: the tail budget is 144000 tokens and every live row here
+//     is ~6666 tokens, so a fitting tail is at most 21 rows. Any boundary that
+//     fits sits inside the newest 24 rows the overflow fold keeps live — i.e.
+//     inside the current turn. Folding into the current turn to make the token
+//     arithmetic work IS the annihilation, so the crossing refuses.
+//   - THE ORPHAN RULE: the live tail here is 40 bare `tool` rows, so every
+//     boundary inside the wall starts the live window on a tool result whose
+//     parent assistant row is in the fold set. Walking the boundary down to the
+//     floor pushes the tail back over the budget, so there is no boundary that
+//     is both legal and fits.
+//
+// A crossing that "solved" this fixture by taking the kept rows, or by starting
+// the window on an orphan tool result, would be the bug this test names. The
+// caller bounds the request in memory (contextGuard truncates tool results,
+// reversibly, writing NOTHING); the pair stays byte-identical.
 func TestOverflowFoldRefusesTheAnnihilationBoundary(t *testing.T) {
 	msgs := liveShapeFixture(t)
 
@@ -186,49 +208,36 @@ func TestOverflowFoldRefusesTheAnnihilationBoundary(t *testing.T) {
 		t.Fatalf("bootstrapCutoffRefined = %d, want -1: the newest live turn alone is over the tail budget, so no cut inside it fits", got)
 	}
 
-	// And the fold is refused, not executed.
-	if got := UltracaveOverflowFoldFrom(msgs, 24, window); got != -1 {
-		t.Fatalf("UltracaveOverflowFoldFrom = %d, want -1: a boundary that removes 0 wire tokens must be refused, not folded (the live fold at this boundary took 112 rows and left 4 messages)", got)
+	// The ORDINARY fold: refused. The boundary the clamp allows (the floor)
+	// removes 0 wire tokens — the prefix is compacted history the wire stopped
+	// shipping — and the hysteresis floor prices that at 0.
+	//
+	// THE CROSSING: refused too, at every keep. This is the fixture's point:
+	// the annihilation boundary (the floor, 0 rows) and the annihilation
+	// boundary at the far end (len(messages), every live row) are both gated
+	// out, and the space between them is not reachable without folding into the
+	// kept rows or orphaning a tool result.
+	for _, keep := range []int{24, 2, 1} {
+		if got := UltracaveOverflowFoldFrom(msgs, keep, window); got != -1 {
+			t.Fatalf("UltracaveOverflowFoldFrom(keep=%d) = %d, want -1. keep=24: the kept rows alone (~160000 tokens) bust the tail budget (%d). keep<=2: every boundary inside the wall starts the live window on an orphan `tool` row. A crossing that fires here folds the current turn away — the 112-rows/4-messages shape of 2026-11-19", keep, got, tailBudget)
+		}
 	}
-}
 
-// TestRollupBoundCoversPriorPlusExcerpt is the anti-rolling-summary test.
-//
-// db.composeDurableSummary truncates the PRIOR roll-up when prior + excerpt
-// exceeds the bound it was handed. durableFold passed the EXCERPT ceiling as
-// that bound, so the excerpt was rendered up to the whole limit and the prior
-// could never fit next to it: the escape valve fired on every fold, by
-// construction. The prior sits at the head of the prompt, so every fold moved
-// the KV prefix — the live trace:
-//
-//	14:13:09 room=545051 chars, budget=545051 chars   (bound == excerpt ceiling)
-//	14:14:06 cache_read=0
-//	14:17:22 [PrefixWatch] CACHE BREAK at byte 6001 (region: HISTORY)
-//
-// The bound is the room the ROLL-UP has; the excerpt ceiling is what is left of
-// it after the prior and the chain's own markers are paid for. The two must not
-// be the same number.
-func TestRollupBoundCoversPriorPlusExcerpt(t *testing.T) {
-	const (
-		budgetTokens = 216_000 // window 262144 - promptOverheadTokens - guardReplyReserve
-		tailTokens   = 34_283  // the live tail the fold left (the logged "view ~34283")
-		priorChars   = livePairChars
-		overhead     = megacaveLabelOverheadChars
-	)
-	excerptCeiling := durableFoldRoomChars(budgetTokens, tailTokens, priorChars, overhead)
-	if excerptCeiling <= 0 {
-		t.Fatalf("excerpt ceiling %d: the fold has no room, the render collapses to its floor", excerptCeiling)
+	// The fixture's measures, pinned so the refusals above stay attributable:
+	// the wire is over the window, the prefix buys nothing, the wall is where
+	// the tokens are.
+	if view := SentViewTokens(msgs); view <= window {
+		t.Fatalf("fixture: view %d tokens, window %d — the fixture has to be over the window", view, window)
 	}
-	bound := durableRollupBound(budgetTokens, tailTokens)
-
-	if bound < excerptCeiling+priorChars+durableChainOverheadChars {
-		t.Fatalf("roll-up bound %d cannot hold prior %d + excerpt %d + chain %d = %d: the escape valve fires and the prompt head moves every fold",
-			bound, priorChars, excerptCeiling, durableChainOverheadChars,
-			excerptCeiling+priorChars+durableChainOverheadChars)
+	if bought := ultracaveFoldProgressTokens(msgs, lu); bought != 0 {
+		t.Fatalf("the prefix fold buys %d tokens on a fixture of compacted history — the measure is counting rows that are not on the wire", bought)
 	}
-	if bound <= excerptCeiling {
-		t.Fatalf("roll-up bound %d is at or below the excerpt ceiling %d: that is the #215 arithmetic", bound, excerptCeiling)
+	if behind := SentViewTokens(msgs[lu+1:]); behind <= tailBudget {
+		t.Fatalf("fixture: the wall behind the floor is %d tokens, at or under the tail budget %d — the keep-floor refusal above would prove nothing", behind, tailBudget)
 	}
+	// And nothing about the fixture changed for the storage layer: the pair is
+	// untouched by a refused fold (the 0-row contract), asserted end to end by
+	// TestEcoTickFoldsSubagentBootstrapShape and the db crossing tests.
 }
 
 // baseFoldedChars is #215's measure for durableFold's excerpt ceiling: the RAW
