@@ -456,45 +456,112 @@ func CompactConversationDurable(
 	// orphan tool result at the head of the request — a hard provider error for
 	// strict providers, not a warning.
 	firstKeptIdx := foldFrom
-	for firstKeptIdx < len(messages) && IsCheckpointMessage(messages[firstKeptIdx]) {
-		firstKeptIdx++
-	}
-	for firstKeptIdx < len(messages) && messages[firstKeptIdx].Role == "tool" {
-		firstKeptIdx++
+
+	// ---- THE CROSSING SET, opt-in via the boundary -----------------------
+	//
+	// `crossKeep` is the index of the user row a crossing fold keeps LIVE, or
+	// -1 for the ordinary contiguous prefix fold. The fold-set builder below
+	// reads it.
+	//
+	// A CALLER ASKS FOR A CROSSING BY PASSING foldFrom PAST THE NEWEST USER
+	// ROW: the crossing fold set is "every compactable row, except this one",
+	// which is the one set a boundary cannot express. A boundary at or below
+	// the floor gets the contiguous prefix fold, byte-for-byte today's
+	// behaviour, and no existing caller can pass a boundary past the floor
+	// because every one of them clamps at it. The economics of the ask (does
+	// the wall buy more than the hysteresis floor) stay in the layer that owns
+	// tokens.
+	//
+	// WHY THE FLOOR HAS TO BE CROSSABLE: the floor is the newest user row, and
+	// in the shape CrossingFoldShape describes it is ALSO the boundary that
+	// maximises the prefix fold — so the rule that protects the user's ask is
+	// the rule that pins the fold. Live, conv fb3a4de4204d715e90863d9f,
+	// 2026-11-28 12:55:43: 656 rows, 476 already archived, sent view 460686
+	// tokens against a 262144-token window, newest user row at index 11 of the
+	// 180-row view:
+	//
+	//	overflow fold refused (hysteresis): boundary 11 buys only 1672 tokens (< floor 2500)
+	//
+	// The floor is 11 rows from the head and the other ~440K tokens sit BEHIND
+	// it: context length exceeded, and no durable shrink, every turn, forever.
+	//
+	// WHY IT IS SAFE BY CONSTRUCTION: the kept row is the NEWEST user row, so
+	// the rows after it contain NO user row at all — assistant/tool only,
+	// exactly the compressible material stage 1 compresses and stage 2
+	// summarises. No user word leaves the live window: the row the floor exists
+	// to protect is the row that stays. The fold set resolves to the UPDATE by
+	// row ID (foldSetRowIDs) and the pair is inserted at MIN(seq)-2 over EVERY
+	// row, so a non-contiguous set needs no schema change and the pair can
+	// never land inside it.
+	crossKeep := -1
+	if floor := newestUserIdx(messages); floor >= 0 && foldFrom > floor {
+		if _, ok := CrossingFoldShape(messages); ok {
+			crossKeep = floor
+			// firstKeptIdx STAYS at the caller's boundary: the fold set is
+			// [0, foldFrom) MINUS crossKeep, so the CALLER controls the reach and
+			// the live window is the kept user row plus messages[foldFrom:]. A
+			// caller passing len(messages) asks for "fold everything there is,
+			// keep the floor live"; a caller passing a boundary inside the wall
+			// folds the older part of the wall and keeps the newest rows live.
+			// The second is what keeps a crossing fold from deleting the current
+			// turn: the wall behind the newest user row is in-flight tool work,
+			// and the live tail budget that governs the ordinary fold governs
+			// here too.
+			utils.Log("[DurableCompact] crossing the user-row floor: conv=%s boundary=%d sliceLen=%d keptLive=%d keptRole=%q rowsBehind=%d rowsAhead=%d — the newest user row stays LIVE and every compactable row before the boundary, including those behind the floor, folds; stopping AT the floor keeps the whole wall and shrinks nothing",
+				conversationID, foldFrom, len(messages), floor, roleAt(messages, floor), countCompactableAfter(messages, floor), countCompactableBefore(messages, floor))
+		}
 	}
 
-	// The live tail must stay anchored on a USER row. A long tool chain that
-	// pushes the user's actual ask into the summary leaves a pure
-	// assistant/tool wall in the live tail: every budgeting pass then has no
-	// user anchor and the model loses the thread. The newest user row is the
-	// floor — the fold never crosses it.
-	if lu := lastUserIdx(messages); lu <= 0 {
-		// No user row at all (or the very first row is the only one): there is
-		// no safe live window, so nothing may be folded.
+	if crossKeep < 0 {
+		// THE FLOOR CLAMP, unchanged, for every caller that did not ask for a
+		// crossing (which is every existing caller).
 		//
-		// THIS IS THE GUARD THE LIVE 0-ROW FOLD HIT. Conversation
-		// a44a43258742259a60be242d is a SUB-AGENT conversation: its only user
-		// row is seq 0 (the task), every later row is assistant/tool. So
-		// lastUserIdx == 0 and this guard fired — and pre-fix it printed
-		// NOTHING, which is why /app/data/server.log has
-		//
-		//	10:51:02 [Eco] conv a44a43258742259a60be242d cutoff=67 (of 68 messages), prior checkpoint end=-1
-		//	10:51:47 [Eco] conv a44a43258742259a60be242d durable fold removed 0 rows (cutoff=67 of 68)
-		//
-		// with NO [DurableCompact] line between them: the cause had to be
-		// guessed from the slice shape. Semantics unchanged; the guard is now
-		// attributable.
-		utils.Log("[DurableCompact] guard NO_USER_ROW_FLOOR: conv=%s boundary=%d clampedFirstKept=%d sliceLen=%d roleAtFirstKept=%q lastUserIdx=%d — the newest non-checkpoint user row is the FLOOR and there is none past index 0, so there is no safe live window; 0 rows folded, checkpoint pair untouched",
-			conversationID, foldFrom, firstKeptIdx, len(messages), roleAt(messages, firstKeptIdx), lu)
-		return 0, nil
-	} else if firstKeptIdx > lu {
-		firstKeptIdx = lu
-	}
-	if firstKeptIdx >= len(messages) || firstKeptIdx <= 0 {
-		// Folding anything would empty the live window.
-		utils.Log("[DurableCompact] guard LIVE_WINDOW_EMPTY: conv=%s boundary=%d clampedFirstKept=%d sliceLen=%d roleAtFirstKept=%q lastUserIdx=%d — the only legal live-window start is out of range, so folding anything ships an empty window; 0 rows folded, checkpoint pair untouched",
-			conversationID, foldFrom, firstKeptIdx, len(messages), roleAt(messages, firstKeptIdx), lastUserIdx(messages))
-		return 0, nil
+		// Never start the live window on a `tool` row: its parent assistant row
+		// (the tool_calls side of the pair) would sit in the fold set, leaving an
+		// orphan tool result at the head of the request — a hard provider error
+		// for strict providers, not a warning.
+		for firstKeptIdx < len(messages) && IsCheckpointMessage(messages[firstKeptIdx]) {
+			firstKeptIdx++
+		}
+		for firstKeptIdx < len(messages) && messages[firstKeptIdx].Role == "tool" {
+			firstKeptIdx++
+		}
+
+		// The live tail must stay anchored on a USER row. A long tool chain that
+		// pushes the user's actual ask into the summary leaves a pure
+		// assistant/tool wall in the live tail: every budgeting pass then has no
+		// user anchor and the model loses the thread. The newest user row is the
+		// floor — the fold never crosses it.
+		if lu := lastUserIdx(messages); lu <= 0 {
+			// No user row past index 0, and no crossing was asked for: there is
+			// no safe live window, so nothing may be folded.
+			//
+			// THIS IS THE GUARD THE LIVE 0-ROW FOLD HIT. Conversation
+			// a44a43258742259a60be242d is a SUB-AGENT conversation: its only user
+			// row is seq 0 (the task), every later row is assistant/tool. So
+			// lastUserIdx == 0 and this guard fired — and pre-fix it printed
+			// NOTHING, which is why /app/data/server.log has
+			//
+			//	10:51:02 [Eco] conv a44a43258742259a60be242d cutoff=67 (of 68 messages), prior checkpoint end=-1
+			//	10:51:47 [Eco] conv a44a43258742259a60be242d durable fold removed 0 rows (cutoff=67 of 68)
+			//
+			// with NO [DurableCompact] line between them: the cause had to be
+			// guessed from the slice shape. Semantics unchanged; the guard is now
+			// attributable. A caller that asks for the crossing (foldFrom past a
+			// user row at index 0) gets past it: keeping index 0 live IS a safe
+			// live window — the task the sub-agent was given, plus the pair.
+			utils.Log("[DurableCompact] guard NO_USER_ROW_FLOOR: conv=%s boundary=%d clampedFirstKept=%d sliceLen=%d roleAtFirstKept=%q lastUserIdx=%d — the newest non-checkpoint user row is the FLOOR and there is none past index 0, and no crossing was asked for, so there is no safe live window; 0 rows folded, checkpoint pair untouched",
+				conversationID, foldFrom, firstKeptIdx, len(messages), roleAt(messages, firstKeptIdx), lu)
+			return 0, nil
+		} else if firstKeptIdx > lu {
+			firstKeptIdx = lu
+		}
+		if firstKeptIdx >= len(messages) || firstKeptIdx <= 0 {
+			// Folding anything would empty the live window.
+			utils.Log("[DurableCompact] guard LIVE_WINDOW_EMPTY: conv=%s boundary=%d clampedFirstKept=%d sliceLen=%d roleAtFirstKept=%q lastUserIdx=%d — the only legal live-window start is out of range, so folding anything ships an empty window; 0 rows folded, checkpoint pair untouched",
+				conversationID, foldFrom, firstKeptIdx, len(messages), roleAt(messages, firstKeptIdx), lastUserIdx(messages))
+			return 0, nil
+		}
 	}
 
 	// ---- RENDER SET = FOLD SET = the reach of the UPDATE, ONE set ---------
@@ -507,8 +574,15 @@ func CompactConversationDurable(
 	// stored roll-up already represents (that re-inflation is what makes
 	// compaction never converge). Checkpoint rows are skipped: the pair is the
 	// summary carrier, not a fold target.
+	// A CROSSING FOLD (crossKeep >= 0) is the one case where the fold set is
+	// NOT a prefix: it is every compactable row EXCEPT the user row at crossKeep,
+	// which stays LIVE. Walking the slice keeps the set in chronological order,
+	// which is what the renderer, the roll-up and the pair all depend on.
 	var folded []utils.Message
 	for i := 0; i < firstKeptIdx; i++ {
+		if i == crossKeep {
+			continue
+		}
 		m := messages[i]
 		if m.Compacted || IsCheckpointMessage(m) {
 			continue
@@ -726,6 +800,120 @@ func lastUserIdx(messages []utils.Message) int {
 		}
 	}
 	return 0
+}
+
+// newestUserIdx is lastUserIdx with the two cases its 0 conflates told apart:
+// -1 = the slice has NO non-checkpoint user row; 0 = its only one sits at
+// index 0. The crossing gate needs the difference, because "the task row is
+// the only user row" is a conversation that CAN be folded and "no user row at
+// all" is one that cannot.
+func newestUserIdx(messages []utils.Message) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" && !IsCheckpointMessage(messages[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// countCompactableBefore counts the rows the ORDINARY prefix fold can take up
+// to idx: not compacted (an earlier fold took those), not the checkpoint pair.
+// It is the material a fold that stops at the floor can reach.
+func countCompactableBefore(messages []utils.Message, idx int) int {
+	n := 0
+	for i := 0; i < idx; i++ {
+		if messages[i].Compacted || IsCheckpointMessage(messages[i]) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// countCompactableAfter counts the rows a fold can take BEHIND idx: not
+// compacted, not the checkpoint pair. Behind the newest user row it is the
+// size of the crossing set — the compressible material the tail is made of.
+func countCompactableAfter(messages []utils.Message, idx int) int {
+	n := 0
+	for i := idx + 1; i < len(messages); i++ {
+		if messages[i].Compacted || IsCheckpointMessage(messages[i]) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// CrossingFoldShape reports the UNSHRINKABLE-TAIL shape and, when it is
+// present, the index of the user row a crossing fold must keep LIVE.
+//
+// THE SHAPE, in the owner's words: "no compactable row before it, at least one
+// compactable row behind it". The ordinary fold — a contiguous prefix ending at
+// the floor — then has nothing to take, and the clamp at the floor keeps every
+// row AFTER the user row, which for a single-user-row conversation is the
+// entire tool wall.
+//
+// WHY CROSSING IS SAFE BY CONSTRUCTION: the kept row is the NEWEST user row, so
+// the rows after it contain NO user row at all — assistant/tool only,
+// exactly the compressible material stage 1 compresses and stage 2 summarises.
+// No user word leaves the live window: the row the floor exists to protect is
+// the row that stays.
+//
+// THE GATE IS STRICT (`before == 0`) AND THAT IS A CONSEQUENCE, NOT AN
+// ACCIDENT. It is what makes the crossing safe by construction: with nothing
+// compactable in front of the floor, the fold set is "the wall", the floor's
+// row is the only live user content, and no ordinary session's prefix is ever
+// touched. Multi-turn and paginated sessions have real history in front of
+// their newest user row, so they keep today's behaviour byte-for-byte.
+//
+// WHAT THE STRICT GATE DOES *NOT* REACH, stated from the live data so nobody
+// re-discovers it by debugging: conv fb3a4de4204d715e90863d9f, 2026-11-28
+// 12:55:43 — 656 stored rows, 476 archived, sent view 460686 tokens against a
+// 262144 window, newest user row at index 11 of the 180-row LLM view, every
+// fold reporting
+//
+//	overflow fold refused (hysteresis): boundary 11 of 180 buys only 1672 tokens (< floor 2500)
+//
+// The view loads with "AND compacted = 0" (db.getConversationFromDB), so rows
+// 2..10 of that view are LIVE rows: countCompactableBefore returns 9, not 0.
+// That conversation therefore does NOT satisfy the strict gate, and the
+// crossing does not fire on it. It is a real, unfixed conversation class — the
+// shape needs a gate that admits "the prefix is real but buys less than the
+// floor", which is a wider gate than the approved one. Tracking it as a
+// follow-up; the crossing here fixes the class the gate does cover (below) and
+// nothing else.
+//
+// lu == 0 IS the shape, not an exclusion: the sub-agent conversation whose
+// ONLY user row is seq 0 (the task) and every later row assistant/tool. The
+// floor guard refuses it ("there is no safe live window") so a sub-agent run
+// can NEVER compact — live, conv a44a43258742259a60be242d, 2026-11-21
+// 10:51:02: 68 rows, cutoff=67, "durable fold removed 0 rows", and the fold
+// ran 12 times for 0 rows. Keeping index 0 live IS a safe live window: the task
+// it was given, plus the pair that carries the wall. `-1` (no non-checkpoint
+// user row at all) is NOT the shape: there is no ask to anchor a window on,
+// and lastUserIdx's 0 cannot tell the two apart, so this function scans itself.
+//
+// Exported because the CALLER side (the eco tick's boundary picker, the
+// overflow fold, the fold's budget) must reach the SAME answer: a picker that
+// refuses the shape on prefix arithmetic never calls the fold at all, and a
+// picker that asks for the crossing must size the boundary, the fold set, the
+// live tail and the progress measure on the set this layer will actually mark.
+func CrossingFoldShape(messages []utils.Message) (keepLive int, ok bool) {
+	lu := newestUserIdx(messages)
+	if lu < 0 {
+		return -1, false
+	}
+	if countCompactableBefore(messages, lu) != 0 {
+		// The ordinary fold has material: it folds the prefix and crosses
+		// nothing. This is where every multi-turn session lands, so their
+		// behaviour is byte-for-byte unchanged.
+		return -1, false
+	}
+	if countCompactableAfter(messages, lu) == 0 {
+		// Nothing behind the floor: crossing would fold an empty set.
+		return -1, false
+	}
+	return lu, true
 }
 
 // maxDurableSummaryChars is the DEFAULT bound of the stored checkpoint

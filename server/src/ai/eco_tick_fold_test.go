@@ -100,53 +100,119 @@ func bootTurn(n int, toolChars int) []utils.Message {
 	return []utils.Message{user, asst, tool}
 }
 
-// TestTickFoldBoundarySubagentShapeRefuses: the live 68-row shape (user row
-// ONLY at 0). The newest-user-row FLOOR leaves no legal live window, so the
-// boundary is refused LOUDLY. Pre-fix this shape walked into findCutoffIndex,
-// produced cutoff=67 of 68, and the fold died silently at the storage layer.
-func TestTickFoldBoundarySubagentShapeRefuses(t *testing.T) {
+// TestTickFoldBoundarySubagentShapeCrosses: the live 68-row shape (user row
+// ONLY at 0).
+//
+// THE OLD INVARIANT WAS "REFUSE IT LOUDLY", and pre-crossing that was the right
+// answer for the storage layer: the newest-user-row FLOOR leaves no legal live
+// window, so the fold returned 0 rows. What that cost is in /app/data/server.log
+// for conv a44a43258742259a60be242d, 2026-11-21 10:51:02: a SUB-AGENT
+// conversation, 68 rows, cutoff=67 of 68, "durable fold removed 0 rows" — the
+// tick asked for a fold 12 times and the request never shrank, because a
+// sub-agent run has ONE user row (the task) and its whole history is the tool
+// wall BEHIND the floor.
+//
+// The crossing fold changes the invariant: the shape is FOLDABLE, keeping the
+// task row LIVE and folding the wall behind it. Refusing it is now the bug, so
+// the assertion is inverted, and it is inverted on the boundary picker (the
+// pure function), which is where the refusal lived.
+func TestTickFoldBoundarySubagentShapeCrosses(t *testing.T) {
 	msgs := liveSubagentShape(100, 2_100, 52_709)
 	if SentViewTokens(msgs) <= 50_000 {
 		t.Fatalf("fixture must be over the fold target: %d tokens", SentViewTokens(msgs))
 	}
-	if got := tickFoldBoundary(msgs, 52_709, 50_000, -1); got != -1 {
-		t.Fatalf("sub-agent shape (only user row at 0) gave boundary %d, want -1 — the newest user row is the FLOOR", got)
+	lu := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" && !db.IsCheckpointMessage(msgs[i]) {
+			lu = i
+			break
+		}
+	}
+	if lu != 0 {
+		t.Fatalf("fixture: the sub-agent shape is the user row ONLY at index 0, got %d", lu)
+	}
+	got := tickFoldBoundary(msgs, 52_709, 50_000, -1)
+	// The tick folds TOWARD THE TARGET, so the boundary lands INSIDE the wall:
+	// the task row stays live, the OLDER wall goes to the roll-up, the newest
+	// rows stay live. len(msgs) would fold the whole wall (annihilation);
+	// anything at or below lu is the old refusal this test replaces.
+	if got <= lu {
+		t.Fatalf("sub-agent shape gave boundary %d, want one PAST the floor %d — the newest user row is the FLOOR and the whole wall is BEHIND it, so the crossing is the ONLY fold this shape can get. Refusing it is the live 12-folds-for-0-rows loop of conv a44a43258742259a60be242d.", got, lu)
+	}
+	if got >= len(msgs) {
+		t.Fatalf("sub-agent shape gave boundary %d, want it INSIDE the wall (len=%d) — folding every row leaves the model the task and a roll-up: the annihilation shape, not compaction", got, len(msgs))
 	}
 }
 
-// TestEcoTickRefusesSubagentBootstrapFold: the whole tick, end to end, on the
-// live shape. The tick must REFUSE with a loud named reason and mint NO pair —
-// no write, so the pair (and the prompt head) stays byte-identical.
+// TestEcoTickFoldsSubagentBootstrapShape: the whole tick, end to end, on the
+// live shape.
 //
-// RED on 83aa917: the tick logs "cutoff=67 (of 68 messages)" then "durable
-// fold removed 0 rows" with NO reason — "tick fold refused" is absent.
+// THE OLD INVARIANT WAS "REFUSE LOUDLY, MINT NO PAIR", and the reason it was
+// right is in /app/data/server.log for conv a44a43258742259a60be242d,
+// 2026-11-21 10:51:02: the tick asked for a fold (cutoff=67 of 68), the storage
+// layer refused (NO_USER_ROW_FLOOR) and printed NOTHING, and the conversation
+// grew without ever shrinking — the loop ran 12 times for 0 rows.
 //
-// lastPT is above the trigger on purpose. The tick used to reach the boundary
-// of a no-pair conversation through a second gate arm (bootstrapFoldNeeded:
-// fold when the view outgrows the budget capTail would apply). That arm is
-// gone with the cap, so the only way in is the real trigger — which is the
-// point: with the cap removed, lastPT measures the view that actually ships.
-func TestEcoTickRefusesSubagentBootstrapFold(t *testing.T) {
+// The crossing fold changes what the right answer is: a sub-agent run has ONE
+// user row (the task) and its entire history is the tool wall BEHIND the floor,
+// so the crossing — task row LIVE, wall folded — is the only durable shrink it
+// can get. The invariants this test guarded are asserted in their surviving
+// form: the machine-only fold is deterministic, the refusal contract (a fold
+// that cannot pay for its write writes nothing) is tested by
+// TestCrossingFoldRefusedWhenWallIsSmall, and the durable effect of a fold that
+// DOES pay for itself is asserted here.
+func TestEcoTickFoldsSubagentBootstrapShape(t *testing.T) {
 	ctx, d, convID := ucDB(t)
 	if _, err := d.Exec(`UPDATE conversations SET model_selected = ? WHERE id = ?`,
 		`{"eco_mode":true}`, convID); err != nil {
 		t.Fatalf("set eco mode: %v", err)
 	}
 	ucPush(t, ctx, convID, liveSubagentShape(100, 2_100, 120_000)...)
+	before := ucLLMView(t, ctx, convID)
+	beforeTokens := SentViewTokens(before)
 
 	buf := captureStdlibLog(t)
 	runEcoSummary(ctx, convID)
 	logged := buf.String()
 
-	if !strings.Contains(logged, "tick fold refused") {
-		t.Fatalf("runEcoSummary must refuse the fold with a named, loud reason; log tail:\n%s",
-			logged[max(0, len(logged)-2_000):])
+	after := ucLLMView(t, ctx, convID)
+	// THE SHRINK: the tick must remove a real fraction of the wire, which is
+	// what the live shape never did (12 folds, 0 rows, view 46331 tokens flat).
+	afterTokens := SentViewTokens(after)
+	if afterTokens >= beforeTokens {
+		t.Fatalf("the tick removed nothing from the sub-agent shape: view %d -> %d tokens. The newest user row is the FLOOR and the whole wall is behind it, so the crossing (keep the task live, fold the wall) is the only durable shrink this conversation has; refusing it is the live 12-folds-for-0-rows loop.\nlog:\n%s",
+			beforeTokens, afterTokens, logged[max(0, len(logged)-2_000):])
 	}
-	for _, m := range ucLLMView(t, ctx, convID) {
-		if db.IsCheckpointMessage(m) {
-			t.Fatal("a refused fold minted a checkpoint pair — a refusal must write NOTHING")
+	// THE TASK ROW STAYS LIVE: the crossing keeps the newest user row in the
+	// window, so the sub-agent's instruction is never summarised away.
+	liveUserRows := 0
+	for _, m := range after {
+		if m.Role == "user" && !db.IsCheckpointMessage(m) {
+			liveUserRows++
 		}
 	}
+	if liveUserRows != 1 {
+		t.Fatalf("%d live user rows after the fold, want exactly 1 (the task) — the crossing keeps the newest user row LIVE", liveUserRows)
+	}
+	// THE WALL GOES TO THE ROLL-UP: the pair exists and carries content.
+	pairRows := 0
+	for _, m := range after {
+		if db.IsCheckpointMessage(m) {
+			pairRows++
+		}
+	}
+	if pairRows != 2 {
+		t.Fatalf("%d checkpoint rows after the fold, want 2 (the crossing mints the pair that carries the wall)", pairRows)
+	}
+	if txt := ucSummaryText(t, ctx, convID); strings.TrimSpace(txt) == "" {
+		t.Fatalf("the pair carries no roll-up — %d tokens folded are represented by nothing", beforeTokens-afterTokens)
+	}
+	// The tick says which fold it ran, so the live 0-row fold stays attributable.
+	if !strings.Contains(logged, "crossing fold") {
+		t.Fatalf("the tick must log the crossing fold by name (the live fold was unattributable).\nlog:\n%s", logged[max(0, len(logged)-2_000):])
+	}
+	t.Logf("sub-agent shape: view %d -> %d tokens, task row live, pair minted, %d tokens folded to the roll-up",
+		beforeTokens, afterTokens, beforeTokens-afterTokens)
 }
 
 // TestTickFoldBoundaryNoPairRefusesFittingView: the NO-PAIR RULE in its

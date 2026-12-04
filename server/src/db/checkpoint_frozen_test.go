@@ -835,11 +835,23 @@ func TestDurableFrozenFoldBoundaryNeverStartsOnToolRow(t *testing.T) {
 	}
 }
 
-// TestDurableFrozenFoldNeverFoldsPastTheLastUserRow: a boundary at the very end of
-// the slice is clamped back to the newest user row, so the live tail can never
-// collapse to nothing (the "100 assistant/tool rows behind the checkpoint with
-// zero user messages" wedge).
-func TestDurableFrozenFoldNeverFoldsPastTheLastUserRow(t *testing.T) {
+// TestDurableFrozenFoldCrossingKeepsTheFloorLive: the clamp's PURPOSE is
+// preserved, its MECHANISM changed by the crossing fold (2026-12-01).
+//
+// THE OLD ASSERTION was "folded == 0": a boundary at the end of the slice was
+// clamped back to the newest user row, so nothing past the floor was ever
+// folded and the live tail could not collapse. That clamp is exactly what made
+// the wedge permanent — the "100 assistant/tool rows behind the checkpoint with
+// zero user messages" shape, and conv a44a43258742259a60be242d's
+// "durable fold removed 0 rows" printed 12 times on 2026-11-21.
+//
+// THE CROSSING FOLD takes the boundary at the end of the slice, keeps the newest
+// user row LIVE, and folds the wall behind it. So the invariant that matters is
+// the one this test was named for, asserted directly: the live window is NOT
+// empty, it starts on a user row (not an orphan tool result), the floor's row is
+// the live user content, and the fold is non-destructive (rows flagged, never
+// deleted).
+func TestDurableFrozenFoldCrossingKeepsTheFloorLive(t *testing.T) {
 	const user = "fz_floor"
 	db := openFrozenDB(t, user)
 	ctx := frozenCtx(user)
@@ -855,16 +867,63 @@ func TestDurableFrozenFoldNeverFoldsPastTheLastUserRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
+	if k, ok := CrossingFoldShape(conv.Messages); !ok || k != 0 {
+		t.Fatalf("fixture must be the crossing shape (one user row, wall behind): keepLive=%d ok=%v", k, ok)
+	}
 	folded, err := CompactConversationDurable(ctx, convID, conv.Messages, len(conv.Messages), nil)
 	if err != nil {
 		t.Fatalf("fold: %v", err)
 	}
-	if folded != 0 {
-		t.Fatalf("folded=%d: the newest user row is the floor, nothing may be folded past it", folded)
+	if folded == 0 {
+		t.Fatalf("folded=0 at a boundary of len(messages): the crossing exists for exactly this shape (one user row, a wall behind it). Refusing it is the live 12-folds-for-0-rows loop of conv a44a43258742259a60be242d, 2026-11-21 10:51:02")
 	}
-	if p := checkpointRows(t, db, convID); p.Count != 0 {
-		t.Fatalf("a fold with no legal boundary minted %d checkpoint rows", p.Count)
+	if folded >= len(conv.Messages) {
+		t.Fatalf("folded=%d of %d: the newest user row must stay LIVE (the crossing keeps the floor in the window)",
+			folded, len(conv.Messages))
 	}
+
+	after, err := GetConversationByIdInternal(ctx, convID)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	var firstLive *utils.Message
+	var liveUser, liveCount int
+	for i := range after.Messages {
+		m := after.Messages[i]
+		if m.Compacted || IsCheckpointMessage(m) {
+			continue
+		}
+		if firstLive == nil {
+			cp := m
+			firstLive = &cp
+		}
+		liveCount++
+		if m.Role == "user" {
+			liveUser++
+		}
+	}
+	if firstLive == nil || liveCount == 0 {
+		t.Fatal("the crossing emptied the live window — the clamp's invariant must survive the crossing")
+	}
+	if firstLive.Role == "tool" {
+		t.Fatalf("live window starts on an orphan tool row (name=%s): the pair's assistant half was folded away", firstLive.Name)
+	}
+	if liveUser != 1 {
+		t.Fatalf("%d live user rows, want exactly 1 — the crossing keeps the floor's row and there is no other user row in this shape", liveUser)
+	}
+	if p := checkpointRows(t, db, convID); p.Count != 2 {
+		t.Fatalf("a crossing fold minted %d checkpoint rows, want 2 — the wall it folded has to be represented", p.Count)
+	}
+	// Non-destructive: rows flagged, never deleted.
+	var total int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id = ?`, convID).Scan(&total); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if total < len(conv.Messages) {
+		t.Fatalf("%d rows in the table, %d in the fold's slice: a fold flags, it never deletes", total, len(conv.Messages))
+	}
+	t.Logf("crossing fold: folded %d of %d, live %d rows (1 user), pair minted, %d rows on disk",
+		folded, len(conv.Messages), liveCount, total)
 }
 
 // TestDurableFrozenFoldBoundsSuccessPathExcerpt: THE WORST DEFECT. The

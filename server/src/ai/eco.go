@@ -1247,6 +1247,27 @@ func liveFoldSet(messages []utils.Message) []utils.Message {
 	return out
 }
 
+// foldSetForSlice is the ai layer's fold set for a boundary, and it MUST be
+// the set the storage layer marks. For a crossing fold the boundary sits PAST
+// the newest user row and the storage layer keeps that row LIVE, so a plain
+// liveFoldSet(messages[:foldFrom]) hands the summariser a row the fold does NOT
+// evict: stage 1 compresses the user's ask into the roll-up while the row stays
+// in the window (the same ask twice), and every budget computed from it is for
+// a row that is not leaving. One predicate for both layers.
+func foldSetForSlice(messages []utils.Message, foldFrom int) []utils.Message {
+	if kept, ok := db.CrossingFoldShape(messages); ok && foldFrom > kept {
+		out := make([]utils.Message, 0, len(messages))
+		for i := 0; i < foldFrom && i < len(messages); i++ {
+			if i == kept || messages[i].Compacted || db.IsCheckpointMessage(messages[i]) {
+				continue
+			}
+			out = append(out, messages[i])
+		}
+		return out
+	}
+	return liveFoldSet(messages[:foldFrom])
+}
+
 // SentViewRowCharsShipped is SentViewRowChars measured on the bytes THIS model
 // ships: a tool row with a stored caveman projection ships the projection
 // (index.go substitutes msg.CompressedContent for the raw body when
@@ -1460,7 +1481,18 @@ func durableFold(ctx context.Context, conversationID string, messages []utils.Me
 	// Live tail this fold leaves in place, and the roll-up it carries
 	// forward, both in chars — the budget is what is LEFT for the new
 	// excerpt after both are paid for.
+	//
+	// A CROSSING FOLD keeps the newest user row LIVE while folding rows that
+	// sit BEFORE the boundary, so the ordinary `messages[foldFrom:]` sum misses
+	// the kept row: the live tail would be budgeted short, the roll-up inflated,
+	// and the row the crossing keeps is exactly the row that rides the next
+	// request. The kept row is part of the tail. Same predicate as the storage
+	// layer, so boundary, fold set, tail and roll-up bound are one shape read
+	// once.
 	tailTokens := SentViewTokens(messages[foldFrom:])
+	if kept, ok := db.CrossingFoldShape(messages); ok && foldFrom > kept {
+		tailTokens += SentViewTokens(messages[kept : kept+1])
+	}
 	priorChars := len(priorSummary)
 	overhead := megacaveLabelOverheadChars
 	room := durableFoldRoomChars(budget, tailTokens, priorChars, overhead)
@@ -1470,7 +1502,7 @@ func durableFold(ctx context.Context, conversationID string, messages []utils.Me
 	// and the checkpoint pair, and renders EXACTLY that set — so every number
 	// the ai layer derives here must be measured on the same set, or the
 	// caller budgets for rows the fold will never represent.
-	foldable := liveFoldSet(messages[:foldFrom])
+	foldable := foldSetForSlice(messages, foldFrom)
 	// The room is a CEILING, not a licence. A fold that renders the folded
 	// rows at their own size is not a compaction: the megacave transform
 	// runs at ratio ~1.045 on prose+tool content (it ADDS labels and the
@@ -1765,7 +1797,7 @@ func escalateSummarise(ctx context.Context, conversationID string, messages []ut
 		}
 		capped := payload
 		capped.FoldAnswerCap = deltaOutputTokens(foldedChars, ceiling)
-		foldable := liveFoldSet(messages[:foldFrom])
+		foldable := foldSetForSlice(messages, foldFrom)
 		txt2, err2 = attemptFoldSummaryMegacaveStage(ctx, convForSummary, model, foldable, foldStageSummarize, capped)
 		if err2 != nil || strings.TrimSpace(txt2) == "" {
 			if err2 == nil {
@@ -2022,6 +2054,158 @@ func ultracaveMinFoldProgressTokens(target ...int) int {
 	return t * ultracaveMinFoldProgressPercent / 100
 }
 
+// crossingFoldProgressTokens is the sent-view tokens a crossing fold buys: the
+// rows of ITS OWN fold set — every compactable row before the boundary EXCEPT
+// the newest user row, which stays LIVE. Same units as the ordinary measure
+// (SentViewRowChars / 3), same exclusions (the pair, rows an earlier fold
+// took).
+//
+// WHY THE CALLER NEEDS ITS OWN MEASURE: the ordinary measure sums rows before a
+// boundary, and for a crossing boundary that sum counts the newest user row —
+// the one row the fold does NOT evict. Counting it lets a fold claim credit for
+// shipping the user's ask twice. And the live refusal (conv
+// fb3a4de4204d715e90863d9f, 2026-11-28 12:55:43: "boundary 11 buys only 1672
+// tokens (< floor 2500)") prices the fold on the PREFIX, while the material it
+// needs is BEHIND the boundary. This function prices the set that leaves the
+// window — exactly the rows foldSetForSlice returns for the same boundary.
+func crossingFoldProgressTokens(messages []utils.Message, keepLive, foldFrom int) int {
+	removed := 0
+	for i := 0; i < foldFrom && i < len(messages); i++ {
+		if i == keepLive {
+			continue
+		}
+		if db.IsCheckpointMessage(messages[i]) || messages[i].Compacted {
+			continue
+		}
+		removed += SentViewRowChars(messages[i])
+	}
+	return removed / 3
+}
+
+// crossingTickTailBudgetTokens is the live tail the TICK's crossing fold leaves
+// in place: the target itself. The tick folds so that the sent view comes back
+// to the target (findCutoffIndex cuts where the live tail is ~the target), so
+// the tail a crossing fold leaves is budgeted on the same bar.
+func crossingTickTailBudgetTokens(target int) int {
+	if target <= 0 {
+		return 0
+	}
+	return target
+}
+
+// crossingFoldBoundary is the crossing fold's answer to the boundary pickers
+// (the eco tick, the overflow fold): the SMALLEST boundary past the newest user
+// row whose live tail still fits `tailBudget` — i.e. keep the newest user row
+// AND as much of the newest wall as the window can carry, and fold the older
+// part of the wall (plus the cheap prefix in front of the floor).
+//
+// WHY THE BOUNDARY IS INSIDE THE WALL, NOT AT THE END OF THE SLICE: the wall
+// behind the newest user row is the CURRENT turn's in-flight tool work. Folding
+// all of it leaves the model a roll-up and a 34-character ask — the live
+// "112 rows folded, history 3138 -> 4" annihilation of 2026-11-19. Folding only
+// the prefix (the boundary the clamp allows) buys 1672 tokens, which the
+// hysteresis floor refuses, and the request stays over the window forever. The
+// boundary in between is the fold that is BOTH compaction and safe: the rows it
+// takes are assistant/tool rows with NO user row among them (the floor is the
+// newest user row), exactly the material stage 1 compresses and stage 2
+// summarises, while the rows the model needs to keep working stay in the window.
+//
+// `minLiveRows` is the caller's keep floor: the newest N rows a crossing fold
+// may not touch. The overflow fold passes its `keep`; the tick passes a small
+// floor (one tool round). It is a ROW bar, and the token bar above is not a
+// substitute: on a tail of 40 fat rows, len(messages) is a boundary whose live
+// tail is EMPTY, and every token budget fits an empty window — that is
+// precisely the "112 rows folded, history 3138 -> 4" annihilation of
+// 2026-11-19. The crossing never folds into the kept rows.
+//
+// Returns -1 = NO CROSSING, and the caller keeps its own refusal. Three gates:
+// the shape is the storage layer's own (db.CrossingFoldShape — ONE predicate
+// for both layers, so the boundary, the fold set the summariser reads, and the
+// rows the UPDATE marks agree); the live tail fits the budget; and the fold set
+// buys at least the hysteresis floor, because a fold that under-buys is
+// refused, and a REFUSED fold writes NOTHING: the documented 0-row contract,
+// pair byte-identical.
+func crossingFoldBoundary(messages []utils.Message, target, viewTokens, tailBudget, minLiveRows int) int {
+	kept, ok := db.CrossingFoldShape(messages)
+	if !ok {
+		return -1
+	}
+	if tailBudget <= 0 {
+		// No budget known (no window): the config-implied split, the same
+		// fallback the ordinary overflow fold uses.
+		tailBudget = target / 2
+	}
+	if tailBudget <= 0 {
+		return -1
+	}
+
+	// The smallest boundary past the floor whose live tail fits. The tail is
+	// messages[b:], which shrinks monotonically as b grows, so the scan
+	// terminates at the latest at len(messages) (empty tail).
+	b := kept + 1
+	for b < len(messages) && SentViewTokens(messages[b:]) > tailBudget {
+		b++
+	}
+	// THE KEEP FLOOR IS A HARD FLOOR, and it REFUSES rather than clamps.
+	// `minLiveRows` is the caller's row bar: the newest N rows a crossing fold
+	// may not touch (the overflow fold's `keep`, the tick one tool round). Two
+	// bars are needed because they catch different failures, and when they
+	// conflict there is no third answer:
+	//
+	//   - obey the token bar alone: len(messages) is a boundary whose live tail
+	//     is EMPTY, and every token budget fits an empty window — that is the
+	//     "112 rows folded, history 3138 -> 4" annihilation of 2026-11-19.
+	//   - obey the row bar alone: 24 rows of 20000 chars are 240000 tokens,
+	//     over the 144854 tail budget, so the request is STILL over the window
+	//     after the fold — a fold that writes a checkpoint pair and shrinks
+	//     nothing is the churn the hysteresis floor exists to stop.
+	//
+	// So: the crossing folds INSIDE [kept+1, len-minLiveRows] and must fit the
+	// token bar there. If the newest minLiveRows rows alone exceed the tail
+	// budget, the conversation is over the window with its own newest turn, and
+	// the durable answer is NO FOLD — the caller bounds the request in memory
+	// (contextGuard truncates tool results, reversibly, writing nothing).
+	// Folding into the kept rows to make the arithmetic work is the annihilation
+	// this subsystem was built to refuse.
+	if minLiveRows < 1 {
+		minLiveRows = 1
+	}
+	if maxB := len(messages) - minLiveRows; b > maxB {
+		utils.Log("[Eco] crossing fold refused (keep floor): newest user row %d stays live, the caller keeps its newest %d rows (tokens %d) and that alone is over the tail budget %d, so no boundary inside the wall fits — the request is bounded in memory, pair stays byte-identical",
+			kept, minLiveRows, SentViewTokens(messages[max(kept+1, maxB):]), tailBudget)
+		return -1
+	}
+	// The live window never starts on a `tool` row (its parent assistant row
+	// would sit in the fold set: an orphan tool result at the head of the
+	// request, a hard provider error) nor on the checkpoint pair. Walking DOWN
+	// (not up) is required: stepping up to the end of the slice is stepping back
+	// past the keep floor. The pair is (assistant tool_calls, tool result), so
+	// the walk lands on the assistant row that owns the first kept tool result.
+	for b > kept+1 && (messages[b].Role == "tool" || db.IsCheckpointMessage(messages[b])) {
+		b--
+	}
+	if b <= kept || b > len(messages) {
+		return -1
+	}
+	if SentViewTokens(messages[b:]) > tailBudget {
+		// The down-walk gave back rows; if they push the tail over the budget,
+		// the pair boundary does not fit. Refuse, do not fold into the pair.
+		return -1
+	}
+
+	bought := crossingFoldProgressTokens(messages, kept, b)
+	floor := ultracaveMinFoldProgressTokens(target)
+	if bought < floor {
+		utils.Log("[Eco] crossing fold refused (hysteresis): newest user row %d stays live, boundary %d of %d folds %d sent-view tokens (< floor %d, %d%% of target %d, view %d) — the wall behind the user's ask is real compaction material only above this floor; pair stays byte-identical",
+			kept, b, len(messages), bought, floor, ultracaveMinFoldProgressPercent, target, viewTokens)
+		return -1
+	}
+	live := SentViewTokens(messages[b:]) + SentViewTokens(messages[kept:kept+1])
+	utils.Log("[Eco] crossing fold for the unshrinkable tail: newest user row %d stays LIVE, boundary %d of %d folds %d sent-view tokens and leaves %d live (tail budget %d, target %d, floor %d, view %d) — the floor's row and the newest wall survive, the older wall goes to the roll-up",
+		kept, b, len(messages), bought, live, tailBudget, target, floor, viewTokens)
+	return b
+}
+
 // ultracaveFoldProgressTokens is what a fold at `foldFrom` BUYS, in sent-view
 // tokens: the wire size of the live rows it removes, divided by the estimator's
 // char/3.
@@ -2034,6 +2218,16 @@ func ultracaveMinFoldProgressTokens(target ...int) int {
 // HALF the wire size of the rows it replaces), so rows removed here is the
 // honest measure of progress.
 func ultracaveFoldProgressTokens(messages []utils.Message, foldFrom int) int {
+	// NO CROSSING BRANCH, DELIBERATELY. The crossing has its own measure
+	// (crossingFoldProgressTokens) because the rows it evicts are not a prefix,
+	// and the two must never be confused: a branch here that switched on the
+	// SHAPE would silently re-price an ORDINARY fold whose conversation happens
+	// to have a user row behind the boundary — which is most conversations —
+	// and the hysteresis floor is only a gate if the number it compares is the
+	// number the fold will remove. The crossing is opt-in THROUGH THE BOUNDARY
+	// (the pickers pass a boundary past the newest user row; the storage layer
+	// re-checks the shape and the floor re-prices it), so the shape cannot make
+	// this function change its mind.
 	removed := 0
 	for i := 0; i < foldFrom && i < len(messages); i++ {
 		if db.IsCheckpointMessage(messages[i]) || messages[i].Compacted {
@@ -2197,7 +2391,6 @@ func bootstrapCutoffRefined(messages []utils.Message, targetTokens int, lu int) 
 // When no user boundary leaves a tail inside that budget — the agent-turn
 // cliff, see bootstrapCutoffRefined — the boundary is refined INSIDE the
 // newest turn rather than folding the whole conversation.
-
 func UltracaveOverflowFoldFrom(messages []utils.Message, keep int, windowTokens ...int) int {
 	if len(messages) == 0 {
 		return -1
@@ -2210,8 +2403,26 @@ func UltracaveOverflowFoldFrom(messages []utils.Message, keep int, windowTokens 
 		}
 	}
 	if lu <= 0 {
-		// No user row (or the only user row is the first): nothing safe to fold.
-		return -1
+		// No user row past index 0. For the SUB-AGENT shape (the only user row
+		// is index 0 = the task, every later row assistant/tool) that is the
+		// unshrinkable tail, not a dead end: the crossing keeps index 0 live and
+		// folds the wall behind it. Live, conv a44a43258742259a60be242d,
+		// 2026-11-21 10:51:02: 68 rows, cutoff=67, "durable fold removed 0
+		// rows" — the fold ran 12 times for 0 rows and the request never shrank.
+		viewTokens := SentViewTokens(messages)
+		target := ecoTargetTokens()
+		if len(windowTokens) > 0 {
+			_, target = ecoWindowPolicy(ecoConfiguredTrigger(), target, windowTokens[0])
+		}
+		tail := overflowFoldTailBudgetTokens(overflowFoldBudgetTokens(windowTokensOr(windowTokens)))
+		// The overflow fold's own keep floor, defaulted exactly as this function
+		// defaults it below, so the crossing cannot fold the newest tool rounds
+		// away for a caller that passed keep <= 0.
+		keepRows := keep
+		if keepRows <= 0 {
+			keepRows = 24
+		}
+		return crossingFoldBoundary(messages, target, viewTokens, tail, keepRows)
 	}
 	if keep <= 0 {
 		keep = 24
@@ -2311,6 +2522,18 @@ func UltracaveOverflowFoldFrom(messages []utils.Message, keep int, windowTokens 
 	// observed on 2026-11-20 can terminate).
 	if overTarget {
 		if bought := ultracaveFoldProgressTokens(messages, cand); bought < ultracaveMinFoldProgressTokens(target) {
+			// THE PREFIX FOLD IS TOO SMALL. Before the crossing that was the end
+			// of the story, which is why the shape below reported
+			// "context length exceeded and no durable shrink" every turn: the
+			// boundary at the floor buys 1672 tokens while ~440K tokens sit
+			// BEHIND the floor. Try the crossing — it keeps the newest user row
+			// LIVE and folds the wall behind it, and it is gated on the same
+			// floor, so a wall that is genuinely small is still refused (no
+			// write, pair byte-identical).
+			tail := overflowFoldTailBudgetTokens(overflowFoldBudgetTokens(windowTokensOr(windowTokens)))
+			if crossed := crossingFoldBoundary(messages, target, viewTokens, tail, keep); crossed > 0 {
+				return crossed
+			}
 			utils.Log("[Eco] overflow fold refused (hysteresis): view %d tokens over target %d, boundary %d buys only %d tokens (< %d, %d%% of target) — keeping the prompt head and letting the caller trim in memory",
 				viewTokens, target, cand, bought, ultracaveMinFoldProgressTokens(), ultracaveMinFoldProgressPercent)
 			return -1
@@ -2372,6 +2595,14 @@ func tickFoldBoundary(messages []utils.Message, lastPT, target, existingCheckpoi
 		}
 	}
 	if lu <= 0 {
+		// The SUB-AGENT shape: the only user row is index 0 (the task) and every
+		// later row is assistant/tool, so the prefix fold has nothing to take
+		// and the wall is behind the floor. The crossing is the only fold this
+		// conversation can get; it is gated on the same hysteresis floor the
+		// prefix fold obeys, so a small wall is still refused.
+		if crossed := crossingFoldBoundary(messages, target, viewTokens, crossingTickTailBudgetTokens(target), 2); crossed > 0 {
+			return crossed
+		}
 		utils.Log("[Eco] tick fold refused: no non-checkpoint user row past index 0 (view %d tokens, %d messages, lastPT=%d) — a fold would leave no live window; pair stays byte-identical",
 			viewTokens, len(messages), lastPT)
 		return -1
@@ -2439,6 +2670,12 @@ func tickFoldBoundary(messages []utils.Message, lastPT, target, existingCheckpoi
 
 	// THE HYSTERESIS FLOOR.
 	if bought := ultracaveFoldProgressTokens(messages, cand); bought < ultracaveMinFoldProgressTokens(target) {
+		// The prefix fold under-buys the floor. Try the crossing (same floor,
+		// same pair-stays-identical contract on refusal): the tokens of an
+		// unshrinkable tail are BEHIND the boundary the clamp allows.
+		if crossed := crossingFoldBoundary(messages, target, viewTokens, crossingTickTailBudgetTokens(target), 2); crossed > 0 {
+			return crossed
+		}
 		utils.Log("[Eco] tick fold refused (hysteresis): view %d tokens, target %d, boundary %d of %d buys only %d tokens (< floor %d, %d%% of target) — not compaction; pair stays byte-identical",
 			viewTokens, target, cand, len(messages), bought, ultracaveMinFoldProgressTokens(), ultracaveMinFoldProgressPercent)
 		return -1
