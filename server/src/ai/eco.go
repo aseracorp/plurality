@@ -350,8 +350,32 @@ func ecoWindowPolicy(cfgTrigger, cfgTarget, windowTokens int) (trigger, target i
 	if trigger > headroom {
 		trigger = headroom
 	}
-	if t := windowPolicyTargetTokens(trigger); t > target {
-		target = t
+	// THE OPERATOR'S TARGET GOVERNS. The window policy raises the TRIGGER,
+	// because a trigger of 150000 on a 128K model can never fire and on a
+	// 262144 model folds a 147K conversation to a fragment — the trigger is a
+	// statement about when to act, and only the window can say when.
+	//
+	// The TARGET is a statement about how much context the operator wants to
+	// KEEP, and the window does not get to overrule that. The formula below
+	// is the FALLBACK: it fills in a target only when the operator gave no
+	// usable one (0, or at/above the trigger, where a fold has nothing to
+	// remove and the hysteresis floor refuses every fold).
+	//
+	// The old form raised the target to 157333 on a 262144 window against a
+	// configured 50000, and 157333 is the number the fold's progress floor is
+	// a fraction of — 5% of it is 7867 tokens. A fold that buys less than
+	// 7867 is refused. So a conversation whose whole shrinkable range buys
+	// 1672 tokens is refused forever, and the fold cannot run at all.
+	if target <= 0 || target >= trigger {
+		// No usable configured target: fall back to the window-derived formula
+		// (2/3 of what folding can SHRINK, plus the prompt overhead whole). The
+		// formula is the fallback, never the owner of the number: see the note
+		// above, and TestConfiguredTargetGovernsOverTheWindowFormula.
+		if t := windowPolicyTargetTokens(trigger); t > 0 && t < trigger {
+			target = t
+		} else {
+			target = trigger * 2 / 3
+		}
 	}
 	if target <= 0 || target >= trigger {
 		// A target at/above the trigger leaves the fold nothing to remove:
@@ -537,9 +561,32 @@ func tickNeedsFold(lastPT, sentViewTokens, triggerTokens int, target ...int) boo
 	if sentViewTokens <= tgt {
 		return false
 	}
-	// Target arm: the pair exists (the caller passes a target only then) and
-	// the view is over the bar by at least the progress floor.
-	return sentViewTokens-tgt >= ultracaveMinFoldProgressTokens(tgt)
+	// THE TARGET ARM. The view is over the keep-level, so the last fold did not
+	// land where it was supposed to. Two bars, because "over the target" alone
+	// is not enough:
+	//
+	//  1. THE PROGRESS FLOOR. A fold that buys less than
+	//     ultracaveMinFoldProgressTokens is refused by the fold itself, so
+	//     firing on less than that is a tick that folds nothing every turn.
+	//  2. THE MIDPOINT. The view must be over the target by at least as much as
+	//     the target sits below the trigger — sentView >= (target+trigger)/2.
+	//     Without it, a deployment whose target is well below the trigger
+	//     (config 50000 / raised 216000 on a 262144 window) fires on the FIRST
+	//     turn of growth after a fold lands at 50000, so every fold is followed
+	//     by the next fold a turn later. Rewriting the pair rewrites the head of
+	//     the prompt and zeroes the KV prefix cache (measured: cache_read pinned
+	//     at 21521 through back-to-back folds) — and it is the context "jumping"
+	//     the user sees, because the model keeps losing context it had room for.
+	//
+	// The midpoint is scale-free: on the 262144 window with target 157333 and
+	// trigger 216000 it is 186666, so the live miss it exists for (fold landed at
+	// 213534 against a 157333 target) fires, and on target 50000 / trigger
+	// 216000 it is 133000, which folds a young conversation well below the
+	// guard's ~214631 emergency line.
+	if sentViewTokens-tgt < ultracaveMinFoldProgressTokens(tgt) {
+		return false
+	}
+	return sentViewTokens*2 >= tgt+triggerTokens
 }
 
 // lastAssistantPromptTokens scans the conversation backwards and returns
@@ -977,24 +1024,38 @@ func runEcoSummary(ctx context.Context, conversationID string) {
 	// and raises the context-length error the LLM loop answers with a durable
 	// fold, so a conversation that jumps the window in one turn is compacted
 	// durably at the moment it happens, with the user told.
-	// The target arm is passed only when a checkpoint pair exists, which is
-	// what the arm means (see tickNeedsFold): a conversation with no pair has
-	// no archive to shrink, and its first fold is the bootstrap fold.
-	tickTarget := 0
-	if existingCheckpointEndIdx >= 0 {
-		tickTarget = ecoTarget
-	}
+	// The target arm is the bar the LAST fold was supposed to land on, and a
+	// conversation with NO pair has that bar too: its first fold is the
+	// bootstrap fold, and the bar is the same configured target. Passing the
+	// target only when a pair exists left a young conversation invisible
+	// between the target and the trigger — on this 262144 window, from
+	// 50000 (target) to 216000 (trigger), ~166K tokens of growth where the
+	// tick logs "both below trigger - skip" and the ONLY compaction is the
+	// emergency one the preemptive guard raises inside the LLM loop. Measured
+	// live, conv d8c14767fd8381fee14229d7: 15:39:45 → 15:49:45, 17:14:22 →
+	// 17:24:22, 23:46:07 → 23:56:07 — ten minutes each, on the user's turn,
+	// because the fold's summary call hit summaryHTTPTimeout. Early folds are
+	// cheap and off the critical path; late folds are the user's turn.
+	tickTarget := ecoTarget
 	if !tickNeedsFold(lastPT, sentView, ecoTrigger, tickTarget) {
 		utils.Log("[Eco] conv %s lastPT=%d and sent view %d tokens both below trigger=%d - skip",
 			conversationID, lastPT, sentView, ecoTrigger)
 		return
 	}
 	if lastPT <= ecoTrigger && sentView <= ecoTrigger {
-		// The target arm: the conversation has a pair and its view is over the
-		// bar the last fold was supposed to land on. Loud, because this is the
-		// shape where the fold keeps missing its target.
-		utils.Log("[Eco] conv %s sent view %d tokens is over compaction's target=%d (trigger=%d not reached) — the last fold missed its target, compacting again",
-			conversationID, sentView, ecoTarget, ecoTrigger)
+		// The target arm fired: the view is over the keep-level while the
+		// trigger is far away. Loud, because this is the shape where the fold
+		// keeps missing its target — and the wording separates the two cases,
+		// because a conversation with NO pair has no last fold to have missed
+		// anything: it simply grew past the level compaction is meant to keep
+		// it under, and this fold is its first.
+		if existingCheckpointEndIdx < 0 {
+			utils.Log("[Eco] conv %s sent view %d tokens is over compaction's target=%d (trigger=%d not reached) — a new conversation grew %d tokens past the keep-level; folding now, off the user's turn, instead of at the guard's emergency line",
+				conversationID, sentView, ecoTarget, ecoTrigger, sentView-ecoTarget)
+		} else {
+			utils.Log("[Eco] conv %s sent view %d tokens is over compaction's target=%d (trigger=%d not reached) — the last fold missed its target, compacting again",
+				conversationID, sentView, ecoTarget, ecoTrigger)
+		}
 	}
 	if existingCheckpointEndIdx < 0 {
 		utils.Log("[Eco] conv %s lastPT=%d > trigger=%d - compacting toward target=%d (this fold mints the first checkpoint pair)",
