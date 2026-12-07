@@ -105,7 +105,7 @@ func withCleanRegistries(t *testing.T) (*deviceRegistry, *statusRegistry) {
 	stat := &statusRegistry{clients: make(map[*StatusClient]bool)}
 	DeviceRegistry = dev
 	StatusRegistry = stat
-	clientToolTimeouts = &clientToolTimeoutMemo{seen: make(map[string]time.Time)}
+	clientToolTimeouts = &clientToolTimeoutMemo{seen: make(map[string]time.Time), byUser: make(map[string]time.Time), owner: make(map[string]string)}
 	t.Cleanup(func() {
 		DeviceRegistry = devOld
 		StatusRegistry = statOld
@@ -390,7 +390,7 @@ func TestDispatchDeviceToolArmsAndClearsTheMemo(t *testing.T) {
 	if result != "" {
 		t.Fatalf("a timed-out call returns no result, got %q", result)
 	}
-	if !clientToolTimeouts.recentlyTimedOut("conv-memo") {
+	if !clientToolTimeouts.recentlyTimedOut("conv-memo", "u1") {
 		t.Fatal("a device timeout must arm the memo, exactly like the watchdog")
 	}
 	if !strings.Contains(lastToolText(conv), "did not answer within") {
@@ -400,7 +400,7 @@ func TestDispatchDeviceToolArmsAndClearsTheMemo(t *testing.T) {
 	// Answer path clears it. The app answers the NEXT frame whose request is
 	// still pending, so the first dispatch's (already-expired) request is not
 	// replayed into it.
-	clientToolTimeouts.note("conv-memo")
+	clientToolTimeouts.note("conv-memo", "u1")
 	ar2 := NewActiveRequest("conv-memo", "u1", utils.Model{Name: "m"}, utils.ModelSelected{})
 	defer ar2.Cancel()
 	// Same conversation row (already seeded above); only the in-memory copy is
@@ -437,7 +437,7 @@ func TestDispatchDeviceToolArmsAndClearsTheMemo(t *testing.T) {
 		t.Fatal("dispatch must succeed when the device answers")
 	}
 	<-done
-	if clientToolTimeouts.recentlyTimedOut("conv-memo") {
+	if clientToolTimeouts.recentlyTimedOut("conv-memo", "u1") {
 		t.Fatal("an answered call must clear the memo — the device is alive again")
 	}
 }
