@@ -782,6 +782,7 @@ func (ar *ActiveRequest) RunLLMLoop(ctx context.Context, conversation utils.Conv
 					ar.ClientCount() > 0,
 					clientToolIsAdvertised(tc.Function.Name, payload.ClientSideTools),
 					clientToolModeIsAsk(payload, tc.Function.Name),
+					conversationLockedToClient(&conversation, StatusRegistry.ClientIDForUser(ar.UserID)),
 				) {
 					parkable = append(parkable, tc)
 					continue
@@ -1070,11 +1071,45 @@ const clientToolReattachGrace = 5 * time.Second
 //   - "ask" mode with a stream attached: do NOT steer. The approval prompt lives
 //     on the attached client, and steering would auto-execute a call the user
 //     configured to require a click.
-func deviceChannelSteersCall(hasConversationClient, advertisedByStreamClient, askMode bool) bool {
+//   - stream attached, tool advertised, chat LOCKED to the claiming app: steer.
+//     Same executor, sturdier transport (see the function body).
+func deviceChannelSteersCall(hasConversationClient, advertisedByStreamClient, askMode, lockedToClaim bool) bool {
 	if !hasConversationClient {
+		// Background run: steer. A caller with ask mode for this tool answers it
+		// with the explicit "needs approval, nobody to approve it" result, so
+		// steering never auto-executes — it just makes the refusal immediate
+		// instead of parking the turn until the stall watchdog.
 		return true
 	}
-	return !advertisedByStreamClient && !askMode
+	// "ask" needs the approval prompt on the attached client. Auto-executing a
+	// call the user configured to require a click would defeat that setting.
+	if askMode {
+		return false
+	}
+	if !advertisedByStreamClient {
+		return true
+	}
+	// The attached client CAN run the call, so the chat path is chosen: the loop
+	// parks, the app executes its batch, and the app's ONE `tool_results` POST
+	// resumes the loop. That path has a reliability ceiling the channel does
+	// not: the batch's POST must arrive inside the server's stall budget
+	// (clientToolStallTimeout, 90s), and the app's foreground shell bound is
+	// 60s + spawn + drain + handoff margin (shell_service.dart) — a long
+	// command, or a second call queued behind a wedged one, lands the POST
+	// after the watchdog. Production 2026-12-07 (conversation e4e93ea594c801b3):
+	// the app ran the command, the POST arrived ~95s after dispatch, the
+	// watchdog synthesized "Client did not respond within 1m30s", that answer
+	// armed the device-unresponsive memo, and every device call in the thread
+	// and in its sub-agents fast-failed for the rest of the window.
+	//
+	// The device channel has no such ceiling: dispatch blocks in place with its
+	// own 180s budget, the result is persisted by the server when it arrives,
+	// and a lost POST is retried client-side (device_channel.dart _postResult).
+	// So steer whenever the claiming app IS the app this conversation is locked
+	// to — that is the executor the user picked, so consent is unchanged and
+	// only the transport is upgraded. A chat locked to a DIFFERENT client keeps
+	// the chat path byte-for-byte: work must not migrate to another device.
+	return lockedToClaim
 }
 
 // clientToolUnreachable reports whether a client-side tool call must be
