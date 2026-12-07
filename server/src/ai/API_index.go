@@ -94,7 +94,7 @@ func HandleChat(w http.ResponseWriter, r *http.Request) {
 		// answering again, so drop its "unresponsive" memo: without this, a
 		// recovered isolate would keep being fast-failed for the rest of the
 		// window even though it just answered.
-		clientToolTimeouts.clear(payload.ConversationID)
+		clientToolTimeouts.clear(payload.ConversationID, userID)
 
 		// Drop results for a call this conversation's live loop dispatched to
 		// the device channel and is still waiting on. The tool_use for such a

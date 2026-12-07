@@ -110,6 +110,44 @@ plus a watchdog timeout. `server.log` shows both shapes of one conversation:
 `"1 connected clients"` + stall at 08:31/09:31, device-channel dispatch
 answering fine at 08:33 with `"0 connected clients"`.
 
+### The locked-chat case (2026-12-07)
+
+Routing to the claim on `!advertisedByStreamClient` left one stall alive: a
+desktop chat whose app DOES advertise the tool keeps the chat path — the loop
+parks and the app's single `tool_results` POST resumes it. That transport has a
+ceiling the channel does not: the POST must land inside `clientToolStallTimeout`
+(90s), while the app's own bounds allow more (foreground shell 60s + spawn +
+drain + handoff margin, and calls run sequentially behind the shell single-flight
+gate). Production signature (conversation `e4e93ea594c801b3`, 13:20–13:22):
+the app ran the command, its POST landed ~95s after dispatch, the watchdog
+synthesized `Client did not respond within 1m30s`, that answer armed the
+device-unresponsive memo, and every device call in the thread and in its two
+sub-agents fast-failed for the rest of the window.
+
+`deviceChannelSteersCall` therefore gains a `lockedToClaim` term: when the
+conversation is locked to the app holding the live claim, that app IS the
+executor the user chose, so the call is dispatched over the channel (in-place
+180s budget, server-persisted result, client-side POST retry) instead of parked
+on the batch POST. Consent is unchanged — `ask` mode never steers, and a chat
+locked to a DIFFERENT client keeps the chat path byte-for-byte so work never
+migrates to another device. The app stamps its lock when it submits tool results
+(`_stampClientLock`), which is what makes a resumed chat eligible.
+
+### Losing a result is the expensive failure
+
+Both transports can execute successfully and lose the answer, and in both cases
+the model reads "the device did not answer" — which arms the memo and poisons
+every thread of that user. So neither one drops a result:
+
+- device channel: `_postResult` retries the result POST twice (1s + 3s, far
+  below the 180s dispatch window, so it lands on a live pending request); a 404
+  is final, because the loop already synthesized its timeout,
+- chat path: `submitToolResults` retries the `tool_results` POST twice, then
+  keeps the results in `ChatSessionState.undeliveredToolResults`.
+  `resumeTrailingClientToolsIfNeeded` / `_executeClientTools` redeliver them and
+  never re-execute the matching tool call — a re-run of a write is a duplicate
+  mutation.
+
 ### Viewer echo guard
 
 The `tool_use` of a dispatched call reaches every viewer of the conversation.
@@ -160,9 +198,50 @@ idle-closing status stream:
 - Surface it: show a "background run used your device" indicator so an
   unattended call is never invisible.
 
+## The memo must be verified, not trusted (2026-12-07)
+
+`clientToolTimeouts` is the device-unresponsive memo: after a device fails to
+answer a client-tool call, later calls fast-fail for one window instead of
+paying the stall budget again. Two properties of it caused a 30-minute outage of
+device calls on a device that was alive the whole time (conversation
+`e4e93ea594c801b3`, parent of two sub-agents):
+
+1. **It is keyed by conversation.** The wedge is a property of the *device* —
+   one app, one UI isolate, one shared io-worker pool — so a stall in one thread
+   describes every run of that user, and one answered call anywhere makes all of
+   them responsive. Keyed by conversation only, a wedged thread poisoned itself,
+   its clear un-poisoned only itself, and sibling sub-agents kept reading "the
+   device did not answer its previous call" for the rest of the window on a
+   device that had demonstrably just answered. The memo is now keyed by
+   conversation **and** user (`note/clear/recentlyTimedOut` take the user), and
+   an answered call clears both scopes.
+2. **Nothing ever checked it.** The claim's app refreshes every ~30s, so "no
+   answer" can mean *the app is alive and the watchdog abandoned a command that
+   ran past the stall budget* — a long command, not a dead device. Before the
+   memo is allowed to answer a call, the loop pings the app:
+   `probeDeviceChannel` sends one `device_tool_request` carrying
+   `{"command":"echo plurality-device-probe","operation":"exec"}` — no side
+   effects, no writes, no network share — and waits 20s. Answered → the memo is
+   cleared and the call is dispatched. Unanswered → the fast-fail stands, having
+   cost 20s instead of the 180s a real dispatch would have.
+
+Gate (`deviceProbePolicy`): advertised + no conversation client + not `ask`
+mode + the conversation's `client_lock` equals the claim's `client_id` + memo
+armed. The lock condition is what makes the ping meaningful — the app that owns
+this conversation's tool execution is the app being asked — and it keeps every
+other path byte-identical: a background run (no lock) is never probed, a
+streaming chat keeps its chat path, `ask` mode is never executed unattended, an
+unlocked conversation has no owner to ping. The probe is broadcast (tool_use +
+tool_result so viewers see the chip close) and **not persisted**: a tool row
+with no matching assistant `tool_calls` entry would be sent to the provider and
+rejected. It is paid once per batch, and the watchdog fires one in the
+background when it arms the memo, so a resume does not pay the bound.
+
 ## Invariants
 
 - A device tool never runs on the server. The server only routes.
+- The liveness probe runs a fixed echo, never a model-authored command, and only
+  against the app that holds the conversation's client lock.
 - No claim → the existing fast-fail error text stays exactly as today.
 - The claim is per-user and tied to a live connection; a stale claim cannot
   receive work (lazy expiry), so background runs fail fast, not hang.

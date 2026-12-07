@@ -27,25 +27,32 @@ func TestDeviceChannelSteersCall(t *testing.T) {
 		hasConversationConn bool
 		advertisedByStream  bool
 		askMode             bool
+		lockedToClaim       bool
 		want                bool
 	}{
 		// Background run (no stream): the #196 case, unchanged.
-		{"background run steers", false, false, false, true},
-		{"background run, ask mode steers (loop synthesizes the ask refusal)", false, false, true, true},
-		// Desktop chat where the streaming app IS the executor: byte-identical
-		// chat path, including its approval UI.
-		{"desktop chat, tool advertised: chat path", true, true, false, false},
-		{"desktop chat, ask mode: approval prompt stays on the attached client", true, true, true, false},
-		{"attached client, ask mode, tool not advertised: never auto-execute", true, false, true, false},
-		// The bug: a stream is attached but that client cannot run the tool.
-		{"web tab streaming the chat: steer to the claim", true, false, false, true},
+		{"background run steers", false, false, false, false, true},
+		{"background run, ask mode steers (loop synthesizes the ask refusal)", false, false, true, false, true},
+		// Desktop chat where the streaming app IS the executor, on a chat NOT
+		// locked to the claiming app: byte-identical chat path, approval UI kept.
+		{"desktop chat, tool advertised, not locked to claim: chat path", true, true, false, false, false},
+		{"desktop chat, ask mode: approval prompt stays on the attached client", true, true, true, true, false},
+		{"attached client, ask mode, tool not advertised: never auto-execute", true, false, true, true, false},
+		// The #198 bug: a stream is attached but that client cannot run the tool.
+		{"web tab streaming the chat: steer to the claim", true, false, false, false, true},
+		// The 2026-12-07 stall: the attached client CAN run it, and it is the app
+		// holding the claim, so the chat path's 90s POST ceiling is replaced by
+		// the channel's in-place 180s dispatch. Same executor, better transport.
+		{"desktop chat, advertised, locked to the claiming app: steer", true, true, false, true, true},
+		// Locked to a DIFFERENT client than the claim: that device owns the work.
+		{"locked to another client: chat path, work must not migrate", true, true, false, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := deviceChannelSteersCall(tc.hasConversationConn, tc.advertisedByStream, tc.askMode)
+			got := deviceChannelSteersCall(tc.hasConversationConn, tc.advertisedByStream, tc.askMode, tc.lockedToClaim)
 			if got != tc.want {
-				t.Fatalf("deviceChannelSteersCall(conv=%v, advertised=%v, ask=%v) = %v, want %v",
-					tc.hasConversationConn, tc.advertisedByStream, tc.askMode, got, tc.want)
+				t.Fatalf("deviceChannelSteersCall(conv=%v, advertised=%v, ask=%v, locked=%v) = %v, want %v",
+					tc.hasConversationConn, tc.advertisedByStream, tc.askMode, tc.lockedToClaim, got, tc.want)
 			}
 		})
 	}
