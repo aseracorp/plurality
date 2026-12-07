@@ -18,37 +18,42 @@ import (
 // attached to the loop, dispatch is skipped and the model gets the answer
 // immediately.
 func TestClientToolTimeoutMemoBoundsTheStallLoop(t *testing.T) {
-	memo := &clientToolTimeoutMemo{seen: make(map[string]time.Time)}
+	memo := &clientToolTimeoutMemo{seen: make(map[string]time.Time), byUser: make(map[string]time.Time), owner: make(map[string]string)}
 
-	if memo.recentlyTimedOut("conv-a") {
+	if memo.recentlyTimedOut("conv-a", "u1") {
 		t.Fatal("unknown conversation must not be memoized")
 	}
-	memo.note("conv-a")
-	if !memo.recentlyTimedOut("conv-a") {
+	memo.note("conv-a", "u1")
+	if !memo.recentlyTimedOut("conv-a", "u1") {
 		t.Fatal("just-timed-out conversation must be memoized")
 	}
-	if memo.recentlyTimedOut("conv-b") {
+	if memo.recentlyTimedOut("conv-b", "") {
 		t.Fatal("memo must be per-conversation, not global")
 	}
 
-	memo.seen["conv-a"] = time.Now().Add(-clientToolTimeoutMemoWindow - time.Second)
-	if memo.recentlyTimedOut("conv-a") {
+	stale := time.Now().Add(-clientToolTimeoutMemoWindow - time.Second)
+	memo.seen["conv-a"] = stale
+	memo.byUser["u1"] = stale
+	if memo.recentlyTimedOut("conv-a", "u1") {
 		t.Fatal("window must expire so a recovered device is dispatched again")
 	}
 	if _, ok := memo.seen["conv-a"]; ok {
 		t.Fatal("expired entry must be dropped on read")
 	}
+	if _, ok := memo.byUser["u1"]; ok {
+		t.Fatal("expired user entry must be dropped on read")
+	}
 
-	memo.note("conv-a")
-	memo.clear("conv-a")
-	if memo.recentlyTimedOut("conv-a") {
+	memo.note("conv-a", "u1")
+	memo.clear("conv-a", "u1")
+	if memo.recentlyTimedOut("conv-a", "u1") {
 		t.Fatal("an answered call must clear the memo — the device is alive again")
 	}
 
 	// Empty ids must not poison the map with a shared "" key.
-	memo.note("")
-	memo.clear("")
-	if memo.recentlyTimedOut("") {
+	memo.note("", "")
+	memo.clear("", "")
+	if memo.recentlyTimedOut("", "") {
 		t.Fatal("empty conversation id must never be memoized")
 	}
 }
@@ -56,16 +61,16 @@ func TestClientToolTimeoutMemoBoundsTheStallLoop(t *testing.T) {
 // note() is called from the watchdog goroutine and read/cleared from the loop
 // and HandleChat goroutines; -race over concurrent access is the point.
 func TestClientToolTimeoutMemoIsConcurrencySafe(t *testing.T) {
-	memo := &clientToolTimeoutMemo{seen: make(map[string]time.Time)}
+	memo := &clientToolTimeoutMemo{seen: make(map[string]time.Time), byUser: make(map[string]time.Time), owner: make(map[string]string)}
 	const n = 64
 	done := make(chan struct{}, n)
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			defer func() { done <- struct{}{} }()
 			id := "conv-" + string(rune('a'+i%8))
-			memo.note(id)
-			memo.recentlyTimedOut(id)
-			memo.clear(id)
+			memo.note(id, "u"+id)
+			memo.recentlyTimedOut(id, "u"+id)
+			memo.clear(id, "u"+id)
 		}(i)
 	}
 	for i := 0; i < n; i++ {
@@ -76,14 +81,14 @@ func TestClientToolTimeoutMemoIsConcurrencySafe(t *testing.T) {
 // note() must not leak: every conversation that ever stalls would otherwise
 // leave an entry forever.
 func TestClientToolTimeoutMemoNoteEvictsStaleEntries(t *testing.T) {
-	memo := &clientToolTimeoutMemo{seen: make(map[string]time.Time)}
+	memo := &clientToolTimeoutMemo{seen: make(map[string]time.Time), byUser: make(map[string]time.Time), owner: make(map[string]string)}
 	memo.seen["stale-1"] = time.Now().Add(-2 * clientToolTimeoutMemoWindow)
 	memo.seen["stale-2"] = time.Now().Add(-2 * clientToolTimeoutMemoWindow)
-	memo.note("fresh")
+	memo.note("fresh", "u1")
 	if len(memo.seen) != 1 {
 		t.Fatalf("note() must evict stale entries, map has %d: %v", len(memo.seen), memo.seen)
 	}
-	if !memo.recentlyTimedOut("fresh") {
+	if !memo.recentlyTimedOut("fresh", "u1") {
 		t.Fatal("the entry just noted must survive eviction")
 	}
 }
@@ -146,4 +151,42 @@ func TestSynthesizeClientToolResultGuardsNil(t *testing.T) {
 		}
 	}()
 	synthesizeClientToolResult(ar.Ctx, ar, nil, utils.ToolCall{ID: "call_0", Function: utils.FunctionCall{Name: "shell_client__exec"}}, "boom")
+}
+
+// The wedge is a property of the device — one app, one UI isolate, one shared
+// io-worker pool — so a timeout recorded on one thread must bound every run of
+// that user, and one answered call anywhere must free all of them. Production
+// 2026-12-07: a wedged turn poisoned its own conversation only, and sibling
+// sub-agents of the same user kept fast-failing on a device that had just
+// answered a trivial call.
+func TestClientToolTimeoutMemoIsPerDevice(t *testing.T) {
+	memo := &clientToolTimeoutMemo{seen: make(map[string]time.Time), byUser: make(map[string]time.Time), owner: make(map[string]string)}
+
+	memo.note("conv-a", "u1")
+	if !memo.recentlyTimedOut("conv-b", "u1") {
+		t.Fatal("a device that did not answer is memoized for the user's other conversations too")
+	}
+	if memo.recentlyTimedOut("conv-b", "u2") {
+		t.Fatal("another user's device must not be memoized by u1's stall")
+	}
+
+	// One answered call anywhere on that device makes it responsive everywhere.
+	memo.clear("conv-c", "u1")
+	if memo.recentlyTimedOut("conv-a", "u1") {
+		t.Fatal("an answered call must clear the memo for the whole device, not just the answering thread")
+	}
+	if memo.recentlyTimedOut("conv-b", "u1") {
+		t.Fatal("the sibling conversation must be dispatchable again")
+	}
+
+	// A clear that names only a conversation is scoped to it: the device memo is
+	// the authority, and it stays armed until that device answers something.
+	memo.note("conv-a", "u1")
+	memo.clear("conv-a", "")
+	if memo.recentlyTimedOut("conv-a", "") {
+		t.Fatal("the named conversation must be cleared")
+	}
+	if !memo.recentlyTimedOut("conv-b", "u1") {
+		t.Fatal("the device memo stands until the device answers — a conversation-only clear cannot vouch for it")
+	}
 }

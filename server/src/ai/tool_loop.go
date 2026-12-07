@@ -590,6 +590,9 @@ func (ar *ActiveRequest) RunLLMLoop(ctx context.Context, conversation utils.Conv
 			// The reattach wait is paid once per tool batch, not per call.
 			reattachChecked := false
 			hasClientNow := false
+			// The liveness probe below is paid once per batch as well: an app
+			// that does not answer a ping will not answer a second one.
+			probed := false
 			for _, tc := range clientTools {
 				advertised := clientToolIsAdvertised(tc.Function.Name, payload.ClientSideTools)
 				hasConversationClient := ar.ClientCount() > 0
@@ -629,7 +632,30 @@ func (ar *ActiveRequest) RunLLMLoop(ctx context.Context, conversation utils.Conv
 					// gamble — a device that is truly wedged re-arms the memo
 					// via the watchdog, so the worst case is one probe per
 					// window, not one per iteration.
-					if advertised && !hasConversationClient && clientToolTimeouts.recentlyTimedOut(ar.ConversationID) {
+					if advertised && !hasConversationClient && clientToolTimeouts.recentlyTimedOut(ar.ConversationID, ar.UserID) {
+						// "The device is dead" is only honest if the device is
+						// actually unreachable. When this conversation is locked to
+						// the app holding the live claim, that app is ONLINE — it
+						// refreshes its claim every ~30s — and the memo can be pure
+						// residue: the app was abandoned mid-batch by a watchdog and
+						// nothing has asked it a question since. Ask it, with one
+						// side-effect-free ping, before telling the model the device
+						// is dead. Answered → memo cleared, call dispatched.
+						// Unanswered → the fast-fail stands, and the probe cost 20s
+						// instead of the 180s a real dispatch would have cost.
+						if !probed && deviceProbePolicy(
+							advertised,
+							hasConversationClient,
+							clientToolModeIsAsk(payload, tc.Function.Name),
+							conversationLockedToClient(&conversation, StatusRegistry.ClientIDForUser(ar.UserID)),
+							true,
+						) {
+							probed = true
+							if ar.probeDeviceChannel(ctx, &conversation) {
+								executable = append(executable, tc)
+								continue
+							}
+						}
 						msg := clientToolDeviceUnresponsive(tc.Function.Name)
 						utils.Log("[LLMLoop] client tool %s skipped for %s: device timed out within the last %v", tc.Function.Name, ar.ConversationID, clientToolTimeoutMemoWindow)
 						synthesizeClientToolResult(ctx, ar, &conversation, tc, msg)
@@ -1127,8 +1153,10 @@ func armClientToolWatchdog(ctx context.Context, ar *ActiveRequest, conv *utils.C
 	// Remember this for the dispatch path: a device that did not answer one
 	// call will not answer the next, and re-dispatching burns a fresh 90s per
 	// iteration. Cleared when a result does arrive (HandleChat), and expires
-	// with the window so a recovered device is usable again.
-	clientToolTimeouts.note(cur.ID)
+	// with the window so a recovered device is usable again. Keyed by the user
+	// as well as the conversation: the wedge is a property of the device (one
+	// app, one isolate), so one thread must not be the only one that knows.
+	clientToolTimeouts.note(cur.ID, ar.UserID)
 
 	now := time.Now().Format(time.RFC3339)
 	for _, tc := range outstanding {
@@ -1169,6 +1197,25 @@ func armClientToolWatchdog(ctx context.Context, ar *ActiveRequest, conv *utils.C
 	}
 	if err := db.UpdateConversationState(persistCtx, cur.ID, utils.StateProcessing); err != nil {
 		utils.Error("[LLMLoop] client tool watchdog: error setting state", err)
+	}
+
+	// Verify the memo before letting it stand for a full window. "The device
+	// did not answer" is a claim about the DEVICE, and when this conversation
+	// is locked to the app holding the live claim, that app is online — it
+	// refreshes its claim every ~30s. Ping it with one side-effect-free echo:
+	// if it answers, probeDeviceChannel clears the memo and the model's next
+	// call is dispatched instead of fast-failed. Production 2026-12-07: a
+	// command that outlived the stall budget armed the memo, and for the next
+	// 30 minutes every device call in the thread — and in its sub-agents —
+	// answered "the device did not answer its previous call" while the app
+	// answered a trivial call in seconds.
+	//
+	// Fire-and-forget: the resume must not pay the probe's bound, and the
+	// resume's own loop re-reads the memo on its next client-tool batch, so a
+	// probe that lands in between turns that batch from fast-fail to dispatch.
+	if deviceProbePolicy(true, false, false,
+		conversationLockedToClient(cur, StatusRegistry.ClientIDForUser(ar.UserID)), true) {
+		go newAR.probeDeviceChannel(persistCtx, cur)
 	}
 
 	utils.Log("[LLMLoop] client tool watchdog: resuming conversation %s with %d timeout result(s)", cur.ID, len(outstanding))
@@ -1337,7 +1384,7 @@ func (ar *ActiveRequest) dispatchDeviceTool(ctx context.Context, conversation *u
 		// An answered call proves the device isolate is not parked: drop the
 		// unresponsive memo so the next call is dispatched normally (same
 		// semantics as HandleChat clearing it on a chat tool result).
-		clientToolTimeouts.clear(ar.ConversationID)
+		clientToolTimeouts.clear(ar.ConversationID, ar.UserID)
 		ar.persistDeviceToolResult(ctx, conversation, tc, text)
 		return text, true
 
@@ -1345,7 +1392,7 @@ func (ar *ActiveRequest) dispatchDeviceTool(ctx context.Context, conversation *u
 		// Same semantics as the stall watchdog: record the miss so the loop
 		// does not burn the whole dispatch budget again on the next call, and
 		// tell the model exactly why so it stops re-issuing device calls.
-		clientToolTimeouts.note(ar.ConversationID)
+		clientToolTimeouts.note(ar.ConversationID, ar.UserID)
 		utils.Log("[LLMLoop] device channel: %s unanswered for %v on %s — synthesizing timeout result", tc.Function.Name, timeout, ar.ConversationID)
 		synthesizeClientToolResult(ctx, ar, conversation, tc, deviceToolTimeoutError(tc.Function.Name, timeout))
 		return "", false
