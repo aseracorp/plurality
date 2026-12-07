@@ -49,6 +49,19 @@ class ChatSessionState {
   final String? resolvedConversationId;
   final String? title;
 
+  /// Tool results the app EXECUTED but could not deliver: the `tool_results`
+  /// POST failed (socket died, server 5xx). Dropping them is the most expensive
+  /// thing the chat path can do — the server parks until its stall watchdog
+  /// synthesizes "Client did not respond", that answer arms the
+  /// device-unresponsive memo, and every later device call of this thread and
+  /// of its sub-agents fast-fails. Production 2026-12-07 (conversation
+  /// e4e93ea594c801b3): the app ran the command, its POST never landed, and the
+  /// agent spent the next half hour concluding its own device was dead.
+  ///
+  /// Kept so a later resume delivers work that already ran, instead of the app
+  /// re-running it (a re-run of a mutation is worse than a late answer).
+  final List<Message>? undeliveredToolResults;
+
   const ChatSessionState({
     this.state = ConversationState.idle,
     this.items = const [],
@@ -58,6 +71,7 @@ class ChatSessionState {
     this.totalTokens = 0,
     this.resolvedConversationId,
     this.title,
+    this.undeliveredToolResults,
   });
 
   /// Whether there's any streaming content to show.
@@ -80,6 +94,8 @@ class ChatSessionState {
     int? totalTokens,
     String? resolvedConversationId,
     String? title,
+    List<Message>? undeliveredToolResults,
+    bool clearUndeliveredToolResults = false,
   }) {
     return ChatSessionState(
       state: state ?? this.state,
@@ -90,6 +106,9 @@ class ChatSessionState {
       totalTokens: totalTokens ?? this.totalTokens,
       resolvedConversationId: resolvedConversationId ?? this.resolvedConversationId,
       title: title ?? this.title,
+      undeliveredToolResults: clearUndeliveredToolResults
+          ? null
+          : (undeliveredToolResults ?? this.undeliveredToolResults),
     );
   }
 }
@@ -318,6 +337,28 @@ class ChatService {
     return conversationId;
   }
 
+  /// Claim the conversation's client lock for THIS app and return the
+  /// modelSelected carrying it. The lock is what tells the server which device
+  /// owns this conversation's tool execution — and the device-channel routing
+  /// dispatches a chat's device call through the channel only when the
+  /// conversation is locked to the app holding the live claim
+  /// (server/src/ai/tool_loop.go, deviceChannelSteersCall). A resume that
+  /// submits results without stamping it leaves the conversation unowned, so
+  /// the sturdier transport never engages.
+  ModelSelected _stampClientLock(ModelSelected modelSelected, String conversationId) {
+    final claim = ClientIdentity().asLock();
+    if (claim == null) return modelSelected;
+    if (modelSelected.clientLock != null && modelSelected.clientLock!.id == claim.id) {
+      return modelSelected;
+    }
+    final updated = modelSelected.copyWith(clientLock: claim);
+    _conversationsNotifier?.updateConversationMetaData(
+      conversationId: conversationId,
+      modelSelected: updated,
+    );
+    return updated;
+  }
+
   /// Submit client-side tool results back to the server.
   Future<void> submitToolResults({
     required String conversationId,
@@ -330,28 +371,55 @@ class ChatService {
       pendingClientTools: [],
     );
 
-    try {
-      final skillNames = _skills.getSkillNames();
-      final attachedFolder = _folderFromModel(modelSelected);
-      final stream = await _api.postChat(
-        conversationId: conversationId,
-        modelSelected: modelSelected,
-        toolResults: toolResults,
-        clientSideTools: [
-          ..._mcp.getToolList(),
-          if (skillNames.isNotEmpty) _skills.getToolDefinition(),
-          if (attachedFolder != null) ..._filesystem.getToolDefinitions(),
-          if (_isDesktop)
-            _shell.getToolDefinition(attachedFolder: attachedFolder),
-        ],
-        availableSkills: skillNames,
-      );
-      _connectSSE(conversationId, stream, modelSelected);
-    } catch (e) {
-      session.value = session.value.copyWith(
-        state: ConversationState.idle,
-        error: e.toString(),
-      );
+    // The tools already ran. A failed POST must not throw them away: the server
+    // parks until its stall watchdog synthesizes "Client did not respond", that
+    // answer arms the device-unresponsive memo, and every later device call of
+    // this conversation — and of the sub-agents it spawned — fast-fails for the
+    // rest of the window. Retry first (1s + 3s, far below the 90s watchdog, so
+    // the answer lands on the turn that is still waiting), then keep the results
+    // so a later resume delivers them instead of re-running the commands.
+    const delays = [Duration(seconds: 1), Duration(seconds: 3)];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        final skillNames = _skills.getSkillNames();
+        final attachedFolder = _folderFromModel(modelSelected);
+        final stream = await _api.postChat(
+          conversationId: conversationId,
+          modelSelected: modelSelected,
+          toolResults: toolResults,
+          clientSideTools: [
+            ..._mcp.getToolList(),
+            if (skillNames.isNotEmpty) _skills.getToolDefinition(),
+            if (attachedFolder != null) ..._filesystem.getToolDefinitions(),
+            if (_isDesktop)
+              _shell.getToolDefinition(attachedFolder: attachedFolder),
+          ],
+          availableSkills: skillNames,
+        );
+        session.value = session.value.copyWith(
+          clearUndeliveredToolResults: true,
+        );
+        _connectSSE(conversationId, stream, modelSelected);
+        return;
+      } catch (e) {
+        if (attempt >= delays.length) {
+          debugPrint(
+            '[ChatService] tool_results POST failed for $conversationId: $e — '
+            'kept ${toolResults.length} result(s) for redelivery on resume',
+          );
+          session.value = session.value.copyWith(
+            state: ConversationState.idle,
+            error: e.toString(),
+            undeliveredToolResults: toolResults,
+          );
+          return;
+        }
+        debugPrint(
+          '[ChatService] tool_results POST for $conversationId failed ($e) — '
+          'retry ${attempt + 1} in ${delays[attempt].inSeconds}s',
+        );
+        await Future<void>.delayed(delays[attempt]);
+      }
     }
   }
 
@@ -475,14 +543,53 @@ class ChatService {
     }
     if (trailingAssistant == null) return;
 
+    // Results this app ALREADY produced for these calls, whose POST died. They
+    // are delivered as-is; the matching tool call is NOT re-run. Re-running a
+    // write is a duplicate mutation, and the 2026-12-07 incident's re-run timed
+    // out and poisoned the whole conversation.
+    final storedById = <String, Message>{};
+    for (final m in session.value.undeliveredToolResults ?? const <Message>[]) {
+      final id = m.toolCallId;
+      if (id != null && id.isNotEmpty) storedById[id] = m;
+    }
+
     final pending = <ToolCall>[];
     for (final tc in trailingAssistant.toolCalls!) {
       if (resolved.contains(tc.id)) continue;
+      if (storedById.containsKey(tc.id)) continue; // answered, just undelivered
       if (_isClientSideToolName(tc.function.name)) {
         pending.add(tc);
       }
     }
-    if (pending.isEmpty) return;
+
+    if (pending.isEmpty) {
+      // Nothing left to execute. If the app owes results for this turn, submit
+      // exactly those — the provider needs every tool_call answered, so this
+      // batch is the trailing assistant's stored results and nothing else.
+      final owed = trailingAssistant.toolCalls!
+          .map((tc) => storedById[tc.id])
+          .whereType<Message>()
+          .toList();
+      if (owed.isEmpty) return;
+      _resumingClientTools.add(conversationId);
+      try {
+        debugPrint(
+          '[ChatService] redelivering ${owed.length} stored tool result(s) for '
+          '$conversationId (their POST failed)',
+        );
+        session.value = session.value.copyWith(
+          state: ConversationState.waitingForTool,
+        );
+        await submitToolResults(
+          conversationId: conversationId,
+          toolResults: owed,
+          modelSelected: _stampClientLock(conv.modelSelected, conversationId),
+        );
+      } finally {
+        _resumingClientTools.remove(conversationId);
+      }
+      return;
+    }
 
     _resumingClientTools.add(conversationId);
     try {
@@ -1021,6 +1128,20 @@ class ChatService {
     final results = <Message>[];
     final toolDefs = _currentClientToolDefs(modelSelected);
 
+    // Results computed earlier whose POST failed. They belong to this same
+    // turn, so they are merged into this batch (in tool_call order) instead of
+    // re-executing the calls. The provider requires every tool_call of the turn
+    // to be answered, so partial batches are not an option.
+    final storedById = <String, Message>{};
+    for (final m in session.value.undeliveredToolResults ?? const <Message>[]) {
+      final id = m.toolCallId;
+      if (id != null && id.isNotEmpty) storedById[id] = m;
+    }
+    for (final tc in toolCalls) {
+      final m = storedById[tc.id];
+      if (m != null) results.add(m);
+    }
+
     for (final toolCall in toolCalls) {
       final validationError = _validateClientToolArgs(toolCall, toolDefs);
       if (validationError != null) {
@@ -1145,19 +1266,24 @@ class ChatService {
       }
     }
 
+    // Drop the stored results this batch consumed (all of them: a result for a
+    // call the server no longer waits on is stale, and keeping it would make a
+    // later resume re-submit work that is already in the DB).
+    if (storedById.isNotEmpty) {
+      session.value =
+          session.value.copyWith(clearUndeliveredToolResults: true);
+    }
+
     if (results.isNotEmpty) {
-      final claim = ClientIdentity().asLock();
-      if (claim != null &&
-          (modelSelected.clientLock == null ||
-              modelSelected.clientLock!.id != claim.id)) {
-        modelSelected = modelSelected.copyWith(clientLock: claim);
-        _conversationsNotifier?.updateConversationMetaData(
-          conversationId: conversationId,
-          modelSelected: modelSelected,
-        );
-      }
+      modelSelected = _stampClientLock(modelSelected, conversationId);
 
       for (final result in results) {
+        // Results redelivered from `undeliveredToolResults` were already added
+        // when their POST first failed; adding them again would duplicate the
+        // chip in the UI.
+        if (result.toolCallId != null && storedById.containsKey(result.toolCallId)) {
+          continue;
+        }
         _conversationsNotifier?.addMessage(
           conversationId: conversationId,
           message: result,

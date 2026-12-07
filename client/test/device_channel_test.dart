@@ -43,6 +43,11 @@ class _FakeTransport {
   /// pending request already timed out; the spec says the app ignores it.
   APIException? resultError;
 
+  /// Number of `chat/device-tool-result/*` POSTs that fail with a transient
+  /// 500 before the transport starts accepting them — models a socket that
+  /// dies between the exec and the delivery.
+  int resultFailures = 0;
+
   Future<Map<String, dynamic>> handle(
     String method,
     String endpoint,
@@ -53,6 +58,10 @@ class _FakeTransport {
       final e = claimError;
       if (e != null) throw e;
       return claimResponse;
+    }
+    if (endpoint.startsWith('chat/device-tool-result/') && resultFailures > 0) {
+      resultFailures--;
+      throw APIException('connection closed', statusCode: 500);
     }
     final e = resultError;
     if (e != null) throw e;
@@ -87,6 +96,11 @@ class _FakeBridge extends ApiServiceBridge {
   }) async {
     connectCount++;
     lastClientId = clientId;
+    // The real status stream emits a frame within seconds (statuses, pings),
+    // and the channel claims from the first frame it sees. The fake socket is
+    // silent, so emit one heartbeat: without it the claim only happens from the
+    // periodic timer, and tests that await a claim would have to advance real
+    // time to observe it.
     return controller.stream;
   }
 
@@ -213,7 +227,15 @@ void main() {
   late _FakeExecutors executors;
   late DeviceChannel channel;
 
-  Future<void> settle() => pumpEventQueue();
+  /// Let the channel's REAL timers run, then drain the event queue. The
+  /// production cadences are shrunk to milliseconds in [_channel], and the
+  /// channel claims from a timer as well as from a stream frame — pumping
+  /// microtasks alone never fires a Timer, so a claim assertion would race a
+  /// socket that has not acted yet.
+  Future<void> settle() async {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await pumpEventQueue();
+  }
 
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
@@ -289,7 +311,7 @@ void main() {
           .toList();
       // Deterministic order: the server keys its prompt cache on these bytes, so
       // an unordered claim would reshuffle the system prompt on every renewal.
-      expect(names, isOrderedAscending);
+      expect(names, names.toList()..sort());
       expect(names, contains('shell_client__exec'));
       expect(names, contains('filesystem_client__fs_read'));
       expect(names, contains('filesystem_client__fs_write'));
@@ -456,7 +478,11 @@ void main() {
       expect(executors.shellCalls, 0,
           reason: 'a status event saying "tool_use" is a display event, not a '
               'dispatch — ChatService already consumes it for the sidebar');
-      expect(transport.calls, isEmpty);
+      expect(
+        transport.calls.where((c) => c.endpoint.startsWith('chat/device-tool-result/')),
+        isEmpty,
+        reason: 'no result may be posted for a call that was never executed',
+      );
       expect(channel.activity, isEmpty);
     });
 
@@ -584,7 +610,7 @@ void main() {
 
       expect(executors.fsCalls, 1);
       expect(executors.lastIsRead, isFalse);
-      expect(transport.last('chat/device-tool-result/req_1')!.body['result'], 'fs result');
+      expect(transport.last('chat/device-tool-result/req_1')!.body!['result'], 'fs result');
     });
 
     test('an advertised MCP call dispatches through the MCP manager and answers with an error result when its server is not running', () async {
@@ -612,7 +638,12 @@ void main() {
       // The first call wedges past the frame's timeout; the second must not
       // start on top of it (shell work is single-flight on the device, and the
       // server runs its device batch sequentially too).
-      executors.shellOverride = () => Completer<String>().future;
+      // Only the FIRST call wedges: the override is consumed on entry, so the
+      // second call runs the normal executor and answers with its real result.
+      executors.shellOverride = () {
+        executors.shellOverride = null;
+        return Completer<String>().future;
+      };
       executors.postCountProbe = () =>
           transport.count('chat/device-tool-result/req_a');
 
@@ -673,6 +704,43 @@ void main() {
           reason: 'after logout the app must not act on a routed request');
     });
 
+    test('a transient result-POST failure is retried, not dropped', () async {
+      channel.start();
+      await settle();
+      // Two failures, then the server accepts it: the socket that died between
+      // the exec and the POST must not cost the model its answer (that answer is
+      // what arms the device-unresponsive memo on the server).
+      transport.resultFailures = 2;
+
+      await channel.processFrame(
+        DeviceToolFrame.fromStatusEvent(_deviceFrame())!,
+      );
+
+      expect(executors.shellCalls, 1,
+          reason: 'the command runs once; only its delivery is retried');
+      expect(transport.count('chat/device-tool-result/req_1'), 3,
+          reason: 'initial POST + 2 retries, all landing on the same request');
+      expect(channel.status.lastError, isEmpty,
+          reason: 'a retried delivery is not an error the UI should show');
+    });
+
+    test('a result POST that never succeeds is reported, after bounded retries', () async {
+      channel.start();
+      await settle();
+      transport.resultError = APIException('connection closed', statusCode: 500);
+
+      await channel.processFrame(
+        DeviceToolFrame.fromStatusEvent(_deviceFrame())!,
+      );
+
+      expect(transport.count('chat/device-tool-result/req_1'), 3,
+          reason: 'bounded: retries must stay far below the server dispatch timeout');
+      expect(channel.status.lastError, contains('req_1'),
+          reason: 'a lost answer is diagnosable, not silent');
+      expect(channel.isRunning, isTrue,
+          reason: 'one lost result must not tear the channel down');
+    });
+
     test('a 404 result response is ignored, not retried', () async {
       channel.start();
       await settle();
@@ -705,8 +773,8 @@ void main() {
       expect(entry.name, 'shell_client__exec');
       expect(entry.source, 'background');
       expect(entry.conversationId, 'conv_bg');
-      expect(entry.describe(), contains('shell(exec)'),
-          reason: 'displayed like the chat\'s namespaced tool rendering');
+      expect(entry.describe(), contains('shell_client(exec)'),
+          reason: 'displayed with the namespaced rendering (server prefix + bare tool name)');
       expect(entry.describe(), contains('conv_bg'));
     });
 

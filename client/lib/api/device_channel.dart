@@ -906,26 +906,66 @@ class DeviceChannel {
       result: result,
       error: error,
     );
-    try {
-      await _transport(
-        'POST',
-        'chat/device-tool-result/${frame.requestId}',
-        payload,
-      );
-    } on APIException catch (e) {
-      if (e.statusCode == 404) {
-        // The server's pending request already timed out, expired, or belongs to
-        // another user. The spec says the app ignores the response; logging is
-        // what makes a late result diagnosable.
-        debugPrint(
-          '[DeviceChannel] result for ${frame.requestId} ignored '
-          '(404: request no longer pending)',
+    await _postResult(frame.requestId, payload);
+  }
+
+  /// Deliver one result, retrying a transient failure.
+  ///
+  /// Dropping a result is the most expensive thing this channel can do: the
+  /// server's loop is blocked on it for the full dispatch window (180s), the
+  /// model then reads "the device did not answer", and — the part that burned
+  /// 30 minutes on 2026-12-07 — that answer arms the device-unresponsive memo,
+  /// so every later device call of every thread of this user fast-fails. The
+  /// command already RAN; only its answer was lost, usually to one socket that
+  /// died in the moment between the exec and the POST.
+  ///
+  /// So retry, twice, with a short backoff: 1s + 3s stays far below the server's
+  /// dispatch timeout, so a retried answer still lands on a live pending request
+  /// instead of a 404. A 404 is final — the loop already synthesized its
+  /// timeout, and answering a turn that moved on would duplicate a tool row.
+  Future<void> _postResult(
+    String requestId,
+    Map<String, dynamic> payload,
+  ) async {
+    const delays = [Duration(seconds: 1), Duration(seconds: 3)];
+    for (var attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        await _transport(
+          'POST',
+          'chat/device-tool-result/$requestId',
+          payload,
         );
-      } else {
-        _noteError('result POST ${frame.requestId}: ${e.message}');
+        return;
+      } on APIException catch (e) {
+        if (e.statusCode == 404) {
+          // The server's pending request already timed out, expired, or belongs
+          // to another user. The spec says the app ignores the response;
+          // logging is what makes a late result diagnosable.
+          debugPrint(
+            '[DeviceChannel] result for $requestId ignored '
+            '(404: request no longer pending)',
+          );
+          return;
+        }
+        if (attempt == delays.length) {
+          _noteError('result POST $requestId: ${e.message}');
+          return;
+        }
+        debugPrint(
+          '[DeviceChannel] result POST $requestId failed (${e.message}) — '
+          'retry ${attempt + 1} in ${delays[attempt].inSeconds}s',
+        );
+      } catch (e) {
+        if (attempt == delays.length) {
+          _noteError('result POST $requestId: $e');
+          return;
+        }
+        debugPrint(
+          '[DeviceChannel] result POST $requestId failed ($e) — '
+          'retry ${attempt + 1} in ${delays[attempt].inSeconds}s',
+        );
       }
-    } catch (e) {
-      _noteError('result POST ${frame.requestId}: $e');
+      await Future<void>.delayed(delays[attempt]);
     }
   }
 
