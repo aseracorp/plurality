@@ -10,6 +10,7 @@ import 'package:plurality/api/client_identity.dart';
 import 'package:plurality/api/client_tool_ownership.dart';
 import 'package:plurality/api/client_tool_timeout.dart';
 import 'package:plurality/api/client_tool_validation.dart';
+import 'package:plurality/api/client_outbox.dart';
 
 import '../auth/auth-service.dart';
 import '../utils/types.dart';
@@ -153,6 +154,14 @@ class ChatService {
   final SkillsService _skills = SkillsService();
   final FilesystemService _filesystem = FilesystemService();
   final ShellService _shell = ShellService();
+
+  /// Durable store for results this app executed whose POST failed.
+  ///
+  /// `ChatSessionState.undeliveredToolResults` is the fast path, but it dies
+  /// with a crash, a sign-out, or a disposed session — while the server keeps
+  /// waiting on those bytes, arms its device-unresponsive memo, and every later
+  /// device call of the thread fast-fails. The outbox is what survives that.
+  final ClientOutbox _outbox = ClientOutbox.instance;
 
   /// True on the three desktop platforms where `Process.start` works. The
   /// device-side shell tool is only advertised there — on mobile the tool is
@@ -399,6 +408,14 @@ class ChatService {
         session.value = session.value.copyWith(
           clearUndeliveredToolResults: true,
         );
+        // The batch landed: its durable copies are no longer owed. Without
+        // this the outbox would replay answered results on the next resume.
+        await _outbox.removeAll(
+          toolResults
+              .map((m) => m.toolCallId)
+              .whereType<String>()
+              .where((id) => id.isNotEmpty),
+        );
         _connectSSE(conversationId, stream, modelSelected);
         return;
       } catch (e) {
@@ -412,6 +429,13 @@ class ChatService {
             error: e.toString(),
             undeliveredToolResults: toolResults,
           );
+          // Persisted as well as kept in the session: the in-memory copy dies
+          // with a crash, a sign-out, or navigating away from this
+          // conversation, and the server is still waiting on those bytes.
+          for (final m in toolResults) {
+            final entry = chatOutboxEntry(conversationId, m);
+            if (entry.toolCallId.isNotEmpty) await _outbox.add(entry);
+          }
           return;
         }
         debugPrint(
@@ -547,7 +571,18 @@ class ChatService {
     // are delivered as-is; the matching tool call is NOT re-run. Re-running a
     // write is a duplicate mutation, and the 2026-12-07 incident's re-run timed
     // out and poisoned the whole conversation.
+    //
+    // Two sources, merged: the session's in-memory copy (fast path, same
+    // session) and the durable outbox (survives a crash, a sign-out, and a
+    // disposed session — the cases where the server is STILL waiting and the
+    // memo is about to be armed). The session copy wins on a tie: it is the
+    // newer write.
+    await _outbox.load();
     final storedById = <String, Message>{};
+    for (final m in _outbox.chatMessagesFor(conversationId)) {
+      final id = m.toolCallId;
+      if (id != null && id.isNotEmpty) storedById[id] = m;
+    }
     for (final m in session.value.undeliveredToolResults ?? const <Message>[]) {
       final id = m.toolCallId;
       if (id != null && id.isNotEmpty) storedById[id] = m;

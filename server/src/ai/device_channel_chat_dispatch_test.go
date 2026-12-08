@@ -130,6 +130,15 @@ func TestDispatchDeviceToolWithConversationStreamAttached(t *testing.T) {
 	ar := NewActiveRequest("conv-1", "u1", utils.Model{Name: "m"}, utils.ModelSelected{})
 	defer ar.Cancel()
 	ar.AddClient(viewer)
+	// The viewer's writer goroutine ticks on the heartbeat interval and calls
+	// setSSEWriteDeadline, which reads sseWriteTimeout. ar.Cancel() cancels the
+	// request context; it does NOT stop the writer, so a leaked viewer keeps
+	// writing after the test ends and races any later test that mutates that
+	// global (TestSSEClientSendBoundedOnStalledClient does, and -race flagged
+	// exactly that pairing).
+	t.Cleanup(func() {
+		ar.RemoveClient(viewer)
+	})
 	ar.State = utils.StateProcessing
 	if ar.ClientCount() == 0 {
 		t.Fatal("precondition: a conversation stream must be attached")

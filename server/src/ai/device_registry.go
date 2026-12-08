@@ -57,6 +57,12 @@ type devicePending struct {
 	Name           string
 	CreatedAt      time.Time
 	ExpiresAt      time.Time
+	// progress is the app's most recent self-report about this call (elapsed
+	// work, output tail). Written by ReportDeviceProgress, read by the stall
+	// nudge. Zero value means the app has reported nothing — which is a
+	// different fact from "reported that it is busy", and the nudge says which.
+	progress   string
+	progressAt time.Time
 	// results is buffered (1) so Resolve() never blocks on a consumer that has
 	// already walked away (timeout, cancellation, client disconnect).
 	results chan deviceResult

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as path;
 
 import 'package:plurality/api/filesystem_ops.dart';
 import 'package:plurality/api/filesystem_service.dart';
@@ -31,9 +32,12 @@ void main() {
     });
 
     test('an absolute root is normalized', () {
+      // `path.normalize` collapses `sub/..` to the parent, so the expectation
+      // is the parent — the point of the assertion is that the root is
+      // normalized, not that a trailing `/../` survives.
       expect(
         FilesystemService.validateRootPath('${tmp.path}/sub/../'),
-        path.normalize('${tmp.path}/sub'),
+        path.normalize(tmp.path),
       );
     });
 
