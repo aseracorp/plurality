@@ -1044,6 +1044,15 @@ func GenerateTitleForMessage(message, model string) (string, error) {
 	}
 
 	maxTokens := 500
+	// One-shot, deliberately — the only non-streaming LLM call left in the
+	// server. It asks for <=500 tokens at "low" reasoning effort: ~14s at the
+	// deployed backend's median 36.6 tok/s, well inside the shared transport's
+	// 90s ResponseHeaderTimeout, so the failure mode that made streaming
+	// essential for fold summaries (a body-sized wait mistaken for a dead
+	// connection, which cost the same 231234-token prompt twice — see
+	// eco_fold_stream.go) cannot arise here. If the output budget or the effort
+	// level ever grows past that, this call must move to the streamed reader
+	// rather than to a bigger timeout.
 	requestData := StandardChatRequest{
 		Model:           model,
 		Messages:        msgReqList,

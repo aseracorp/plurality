@@ -559,8 +559,13 @@ func TestFoldSummaryRequestShapeAgainstFakeProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
+	// The builder no longer decides the wire format: postSummaryRequest does, so
+	// every fold shape streams by default (eco_fold_stream.go). Asserting
+	// !req.Stream here would pin a policy that lives one call further down, and
+	// the bug this replaced was exactly that coupling — a builder-pinned
+	// stream:false read as "headers mean the answer is ready".
 	if req.Stream {
-		t.Fatal("Stream must be false for a one-shot summary")
+		t.Fatal("a builder must not pre-set Stream: postSummaryRequest owns it")
 	}
 	if req.Model != model.Name {
 		t.Fatalf("model %q, want the chat model %q", req.Model, model.Name)
@@ -605,8 +610,14 @@ func TestFoldSummaryRequestShapeAgainstFakeProxy(t *testing.T) {
 	if sent.Model != model.Name {
 		t.Fatalf("posted model %q, want the chat model %q (the fast model would pay a full prefill)", sent.Model, model.Name)
 	}
-	if sent.Stream {
-		t.Fatal("posted Stream=true; the summary is one-shot")
+	// The summary rides the wire STREAMED. It used to be posted one-shot, and
+	// that single field is what billed the same 231234-token prompt twice on the
+	// deployed build: a Stream:false body moves no bytes until the answer is
+	// finished, so headroom's read timeout called a healthy engine dead at ~900s
+	// and _retry_request re-sent it. See eco_fold_stream.go.
+	if !sent.Stream {
+		t.Fatal("posted Stream=false: a one-shot summary is read as 'headers mean the answer is ready', " +
+			"which is the failure mode this change removes")
 	}
 	if sent.MaxTokens == nil || *sent.MaxTokens <= minSummaryOutputTokens {
 		t.Fatalf("posted max_tokens %v", sent.MaxTokens)
