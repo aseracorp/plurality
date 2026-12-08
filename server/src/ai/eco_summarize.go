@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -85,7 +84,8 @@ const summaryHTTPTimeout = 10 * time.Minute
 // why. That transport sets ResponseHeaderTimeout: 90s, which bounds the time to
 // the FIRST RESPONSE HEADER. For a STREAMING chat request that is the time to
 // the first SSE event, so 90s is generous and a long stream is unaffected. The
-// summary request is Stream: false — a one-shot completion — so its headers
+// ONE-SHOT path (the ECO_FOLD_SUMMARY_STREAM=off escape hatch) is
+// Stream:false, so its headers
 // arrive only when the WHOLE summary has been generated, so the 90s caps the
 // ANSWER at 90 seconds of generation. Measured decode rate on the deployed
 // backend (tok_out / (total_ms - ttfb_ms), decode-dominated samples only,
@@ -354,9 +354,10 @@ func buildSummaryRequestMegacaveStage(ctx context.Context, conv utils.Conversati
 	}
 
 	req := StandardChatRequest{
-		Model:       model.Name, // the CHAT model, never the fast shortcut
-		Messages:    append(head, StandardMessageReq{Role: "user", Content: body}),
-		Stream:      false, // one-shot: the summary is a text answer, not a stream
+		Model:    model.Name, // the CHAT model, never the fast shortcut
+		Messages: append(head, StandardMessageReq{Role: "user", Content: body}),
+		// Stream is set by postSummaryRequest, the single post point for every fold
+		// shape — a builder must not pin the wire format here (eco_fold_stream.go).
 		Tools:       parts.request.Tools,
 		CachePrompt: parts.request.CachePrompt,
 		NKeep:       parts.request.NKeep,
@@ -674,9 +675,10 @@ func buildArchiveEditRequestFromChain(ctx context.Context, conv utils.Conversati
 	}
 
 	req := StandardChatRequest{
-		Model:       model.Name,
-		Messages:    append(head, StandardMessageReq{Role: "user", Content: body}),
-		Stream:      false,
+		Model:    model.Name,
+		Messages: append(head, StandardMessageReq{Role: "user", Content: body}),
+		// Stream is set by postSummaryRequest, the single post point for every fold
+		// shape — a builder must not pin the wire format here (eco_fold_stream.go).
 		Tools:       parts.request.Tools,
 		CachePrompt: parts.request.CachePrompt,
 		NKeep:       parts.request.NKeep,
@@ -828,25 +830,28 @@ func machineOnlyFoldRenderer(show, ceiling int) func([]utils.Message) string {
 	}
 }
 
-// GenerateCheckpointSummaryFromRequest posts an already-assembled chat request
-// to the model's own chat endpoint and returns choices[0].message.content.
+// GenerateCheckpointSummaryFromRequest posts one fold summarisation request and
+// returns the compacted text.
 //
-// The URL is ChatCompletionURLForName(req.Model) — NOT LiteLLMBaseURL — so the
-// summary rides the SAME route the conversation's real requests ride
-// (headroom -> caveman-proxy -> LiteLLM). That is what makes cache reuse
-// possible: a summary posted to a different endpoint is a different cache.
+// The call itself lives in postSummaryRequest, which is where streaming is
+// decided for every fold shape in one place. What stays here is the two things
+// that are this function's job and no one else's: honouring the caller's
+// context without inheriting its budget, and bounding the round-trip.
 //
-// Fail fast, never hang: LiteLLMReady() gates the call (a proxy that was never
-// started returns immediately), and summaryHTTPClient bounds the round-trip for
-// a proxy that accepts and stalls. Non-200 is logged and returned as an error —
-// the caller falls back to the machine-only fold, so no fold is ever lost to a
-// model failure.
+// Honouring ctx matters twice over: a turn the user cancelled must not leave a
+// multi-minute summary running, and ctx is how a caller's deadline shows up as
+// the design's "ctx deadline" failure mode — one of the reasons the machine
+// fallback exists.
 //
-// It takes the caller's ctx (the shape in the design sketch omits it): the fold
-// runs on a user-scoped context that a client disconnect does NOT cancel, while
-// a turn the user cancelled must not leave a multi-minute summary running. The
-// ctx is also how a caller's deadline shows up as the design's "ctx deadline"
-// failure mode, which is one of the reasons the fallback exists.
+// context.WithoutCancel is load-bearing. The eco tick runs inside a 45s DB
+// budget; a summary is a chat completion and must not be cut off by it. It is
+// also what carries the userID claim the storage layer needs.
+//
+// The per-call ceiling (summaryHTTPTimeout) is applied HERE, not by the
+// transport, so it is visible as a deadline on the context. For the streamed
+// path that ceiling is the fold's outer bound and the idle budget is what
+// detects a stalled engine; for the one-shot escape hatch the transport's header
+// budget is raised to match it — see summaryTransportWithHeaderTimeout.
 func GenerateCheckpointSummaryFromRequest(ctx context.Context, req StandardChatRequest) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -857,55 +862,9 @@ func GenerateCheckpointSummaryFromRequest(ctx context.Context, req StandardChatR
 	if !LiteLLMReady() {
 		return "", fmt.Errorf("AI proxy is not ready")
 	}
-	body := marshalNoEscape(req)
-	if len(body) == 0 {
-		return "", fmt.Errorf("cannot marshal the summary request")
-	}
-	url := ChatCompletionURLForName(req.Model) + "/v1/chat/completions"
-	httpReq, err := http.NewRequest("POST", url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	ApplyChatOptimizationHeaders(req.Model, httpReq)
-
-	// Honour the caller's context (a cancelled turn or a shutting-down server
-	// must not keep a summary running), and bound the round-trip by the
-	// summariser's own ceiling, whichever comes first.
 	callCtx, cancelCall := context.WithTimeout(ctx, summaryHTTPTimeout)
 	defer cancelCall()
-	resp, err := summaryHTTPClient.Do(httpReq.WithContext(callCtx))
-	if err != nil {
-		utils.Error("[EcoSummary] summary request failed", err)
-		return "", fmt.Errorf("summary request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	out, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return "", fmt.Errorf("summary response unreadable: %w", readErr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		utils.Error("[EcoSummary] summary request rejected", nil, strconv.Itoa(resp.StatusCode), headOf(string(out), 400))
-		return "", fmt.Errorf("summary request failed with status %d", resp.StatusCode)
-	}
-	var result struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(out, &result); err != nil {
-		return "", fmt.Errorf("failed to parse summary response: %w", err)
-	}
-	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("no choices in summary response")
-	}
-	text := strings.TrimSpace(result.Choices[0].Message.Content)
-	if text == "" {
-		return "", fmt.Errorf("empty summary content")
-	}
-	return text, nil
+	return postSummaryRequest(callCtx, req)
 }
 
 // GenerateCheckpointSummary keeps its historical signature for any legacy
@@ -938,7 +897,7 @@ func GenerateCheckpointSummary(text, model string) (string, error) {
 			{Role: "user", Content: text},
 		},
 		MaxTokens: &maxTokens,
-		Stream:    false,
+		// Stream is set by postSummaryRequest (see eco_fold_stream.go).
 	})
 }
 

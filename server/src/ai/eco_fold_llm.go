@@ -282,8 +282,9 @@ func buildSummaryRequestFromView(ctx context.Context, conv utils.Conversation, m
 		Model: model.Name, // the CHAT model: it owns the warm prefix and the history
 		// The replayed request up to the cap, then ONE appended user row: the cut
 		// is at the END and the brief follows the last row that ships.
-		Messages:    append(append([]StandardMessageReq(nil), kept...), StandardMessageReq{Role: "user", Content: instruction}),
-		Stream:      false, // one-shot: the compacted text is an answer, not a stream
+		Messages: append(append([]StandardMessageReq(nil), kept...), StandardMessageReq{Role: "user", Content: instruction}),
+		// Stream is set by postSummaryRequest, the single post point for every
+		// fold shape — a builder must not pin the wire format here.
 		Tools:       parts.request.Tools,
 		CachePrompt: parts.request.CachePrompt,
 		NKeep:       parts.request.NKeep,
