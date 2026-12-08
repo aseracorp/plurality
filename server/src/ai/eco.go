@@ -1915,16 +1915,48 @@ func durableWriteContext(ctx context.Context) (context.Context, context.CancelFu
 	return context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 }
 
-// summariserCallContext gives the fold's summarisation round-trip a deadline
-// of its OWN. See durableFold: the tick's 45s DB budget is not a budget for a
-// chat completion, and inheriting it turned every fold into a machine-only
-// fallback. WithoutCancel keeps the request-scoped values (userID), detaches
-// the caller's deadline, and applies summaryHTTPTimeout.
+// summariserCallContext detaches the fold's summarisation round-trip from the
+// caller's deadline. See durableFold: the tick's 45s DB budget is not a budget
+// for a chat completion, and inheriting it turned every fold into a machine-only
+// fallback. WithoutCancel keeps the request-scoped values (userID) and drops
+// the caller's deadline.
+//
+// ITS LENGTH IS TWO CALLS, not one, and that is the whole fix. Each summary call
+// bounds itself (GenerateCheckpointSummaryFromRequest: WithTimeout(ctx,
+// summaryHTTPTimeout)), so the ceiling that matters is per CALL. Stamping the
+// SAME length on the parent made one ceiling cover the whole fold, and stage 1
+// runs TWO calls: the prefix replay, then the megacave-body fallback. The
+// parent's clock starts first, so it always won.
+//
+// Live, conv 968e6f85aa33fe06c2beee68 on 2026-12-08: the fold began at
+// 10:57:19 and posted the prefix replay (446 rows, ~222913 tokens). The engine
+// only started that prompt at 11:04:18 — 419 s behind its own queue — and
+// finished it at 11:10:14 with 9298 tokens generated. The SHARED deadline
+// expired at 11:07:19, mid-flight, so a completed 9298-token answer was thrown
+// away, and the megacave-body fallback was issued with no budget left: stage 1
+// was over before its second shape could do any work. Plurality's log cannot
+// say what the engine did next; its own history shows a byte-identical
+// 231234-token prompt served at 11:12:36 (9000 tokens, 377 s, reused 231229 /
+// read 5), a resend of the same payload whose provenance is unresolved —
+// neither 231K request produced a proxy PERF line, so neither rode the
+// compression proxy every chat request goes through. Either way the model's
+// work was paid for and discarded, and the fold stored the machine render.
+//
+// Two calls leaves the fallback a FULL ceiling and keeps the fold bounded; one
+// call guarantees the failure; no deadline at all would let a fold that reaches
+// stage 3 spend five calls times the ceiling on one user turn.
 func summariserCallContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), summaryHTTPTimeout)
+	// TWICE the per-call ceiling, and the arithmetic is the point. Each summary
+	// call bounds itself at summaryHTTPTimeout, so stage 1's first shape can
+	// consume at most that much; a parent one call longer therefore guarantees
+	// the megacave-body fallback still holds a FULL ceiling when it is issued —
+	// which is the defect this fixes — while the fold's summary phase stays
+	// bounded. A bare WithCancel would bound nothing: a fold that reached stage
+	// 3 could then spend five calls times the ceiling, ~50 minutes, on one turn.
+	return context.WithTimeout(context.WithoutCancel(ctx), 2*summaryHTTPTimeout)
 }
 
 // ecoFoldTarget is THE fold target for a model: the size of the live view a

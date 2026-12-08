@@ -335,6 +335,21 @@ func attemptFoldSummaryFromView(ctx context.Context, conv utils.Conversation, mo
 // The stage-1 errors from both shapes are returned joined, so the caller's log
 // names why the model was unavailable.
 func attemptFoldCompress(ctx context.Context, conv utils.Conversation, model utils.Model, foldable []utils.Message, payload ChatPayload, ceiling, foldedChars int) (string, error) {
+	// THE AFFORDABILITY GATE (eco_fold_deadline.go). Both shapes below replay the
+	// conversation, so both cost GPU in proportion to a prefix as large as the
+	// context the fold exists to shrink. If this conversation's summariser already
+	// missed its ceiling at a prefix this size, asking again pays minutes of GPU
+	// for an answer the client discards again (live, conv
+	// 968e6f85aa33fe06c2beee68: two 231234-token prompts, ~18K output tokens, both
+	// thrown away). Returning an error routes durableFold down the branch it
+	// already has for a model failure, so the fold still happens and stores the
+	// deterministic machine render: no model call, no GPU, rows still
+	// represented. The gate re-opens once the prefix is smaller than what failed.
+	replayTokens := SentViewTokens(conv.Messages)
+	if !foldDeadlineMisses.affordSummariser(conv.ID, replayTokens) {
+		return "", fmt.Errorf("the fold summariser was skipped: it already missed its ceiling on a %d-token prefix and this replay is %d tokens",
+			foldDeadlineMissSize(conv.ID), replayTokens)
+	}
 	txt, replayErr := attemptFoldSummaryFromView(ctx, conv, model, payload, foldStageCompress, ceiling, foldedChars)
 	if replayErr == nil && strings.TrimSpace(txt) != "" {
 		return txt, nil
@@ -354,6 +369,14 @@ func attemptFoldCompress(ctx context.Context, conv utils.Conversation, model uti
 	}
 	if bodyErr == nil {
 		bodyErr = fmt.Errorf("the summariser answered with an empty checkpoint")
+	}
+	// A DEADLINE is not a transient: it says this prefix cannot be summarised in
+	// time, and the next fold's replay is bigger, not smaller. Record the size so
+	// the next fold does not pay again. A proxy that is down or a non-200 fails
+	// fast and costs no GPU, so those are NOT recorded — see
+	// foldSummariserDeadlineMissed.
+	if foldSummariserDeadlineMissed(reason) || foldSummariserDeadlineMissed(bodyErr) {
+		foldDeadlineMisses.record(conv.ID, replayTokens)
 	}
 	return "", fmt.Errorf("stage 1: prefix replay: %v; megacave body: %w", reason, bodyErr)
 }
