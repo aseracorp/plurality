@@ -45,6 +45,45 @@ class ShellService {
   /// pool is small enough that a handful of them starves the app's own sockets.
   final SingleFlight _shellGate = SingleFlight();
 
+  /// When the current foreground command started, null while none runs.
+  ///
+  /// The command's output is collected on the worker isolate and cannot be read
+  /// from the UI isolate (no shared heap, and `compute()` spawns a fresh
+  /// isolate per call), so liveness is what this UI-side clock can honestly
+  /// report: a device call is invisible for up to 60s otherwise, and the
+  /// server's stall watchdog reads that silence as a dead device (2026-12-07).
+  DateTime? _foregroundStartedAt;
+  String? _foregroundCommand;
+
+  /// One-line progress summary of shell work this app is doing right now, for
+  /// the device channel's heartbeat. Empty when nothing runs.
+  ///
+  /// Background tasks (`operation: start`) contribute their real output tail,
+  /// which lives in this isolate; a foreground command contributes elapsed
+  /// time, which is the fact a viewer actually needs — "55s in and still
+  /// running" versus no information at all.
+  String describeProgress() {
+    final parts = <String>[];
+    final started = _foregroundStartedAt;
+    if (started != null) {
+      final secs = DateTime.now().difference(started).inSeconds;
+      final cmd = _foregroundCommand ?? '';
+      final oneLine = cmd.length > 60 ? '${cmd.substring(0, 60)}…' : cmd;
+      parts.add('foreground command running ${secs}s: $oneLine');
+    }
+    for (final bp in BgProcessRegistry().list()) {
+      if (bp.state != 'running') continue;
+      final secs = DateTime.now().difference(bp.startedAt).inSeconds;
+      final tail = bp.stdout.tail(200).trim();
+      parts.add(
+        tail.isEmpty
+            ? 'background task ${bp.taskId} running ${secs}s'
+            : 'background task ${bp.taskId} running ${secs}s — $tail',
+      );
+    }
+    return parts.join('\n');
+  }
+
   static final ShellService _instance = ShellService._internal();
   factory ShellService() => _instance;
   ShellService._internal();
@@ -382,6 +421,10 @@ class ShellService {
     );
 
     final res = await _shellGate.run(() async {
+      // Marked inside the gate: only the command actually running is reported,
+      // never one queued behind it.
+      _foregroundStartedAt = started;
+      _foregroundCommand = command;
       try {
         return await compute(
           runShellOnWorker,
@@ -393,6 +436,9 @@ class ShellService {
           spawnError: shellHandoffTimeoutMessage(shell.executable, shellHandoffBound(req))
               .replaceFirst('Error: ', ''),
         );
+      } finally {
+        _foregroundStartedAt = null;
+        _foregroundCommand = null;
       }
     });
     final duration = DateTime.now().difference(started);

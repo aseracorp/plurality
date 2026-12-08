@@ -51,6 +51,18 @@ when unknown/expired/belongs to another user (the app ignores the response).
 `result` and `error` are concatenated server-side (`result` + `\n` + `error`
 when both non-empty), matching how a chat tool result is stored.
 
+### `POST /chat/device-tool-progress/<request_id>` (auth'd)
+```json
+{ "snippet": "<output tail collected so far>" }
+```
+→ `200 {"ok": true}` when a live pending request of this user matched; `404`
+when the call already resolved, expired, or belongs to another user. `snippet`
+is optional — an empty body is a valid liveness ping. The answer is **advisory**:
+it never resolves, cancels, or extends the call, never persists a message, and
+never touches the timeout budget. The server stamps the pending entry (so the
+dispatch's expiry branch can see it) and republishes it as
+`device_tool_progress`.
+
 ## Status stream frames
 
 `StatusEvent` gains:
@@ -62,6 +74,17 @@ when both non-empty), matching how a chat tool result is stored.
 
 Device requests are targeted: the server sends the frame only to status
 clients whose `client_id` equals the claim's. Legacy clients never see them.
+
+The progress protocol (P4) adds two types:
+- `device_tool_heartbeat` — server → app, every `deviceHeartbeatInterval` (25s)
+  while a call is in flight, carrying `{request_id}`. The app answers with the
+  progress POST above. A legacy app that ignores it behaves exactly as before.
+- `device_tool_progress` — app → server → viewers, carrying
+  `device_progress {name, elapsed_seconds, snippet}`. `elapsed_seconds` is
+  measured server-side from dispatch (the two clocks are not synchronized), and
+  `snippet` is capped at 400 bytes, keeping the tail cut on a rune boundary.
+  Routed to the claiming app **and** to the conversation's viewers, with the
+  run's `conversation_id` so a viewer can route it.
 
 ## Server dispatch (tool loop)
 
@@ -237,6 +260,63 @@ with no matching assistant `tool_calls` entry would be sent to the provider and
 rejected. It is paid once per batch, and the watchdog fires one in the
 background when it arms the memo, so a resume does not pay the bound.
 
+## A long device call must not be silent (P4)
+
+Production signature (2026-12-07, conversation `e4e93ea594c801b3`, nb03): the
+app's foreground shell bound is 60s, the chat watchdog is 90s, and a device
+dispatch budget is minutes. A 55s command emitted **nothing** in that window —
+no transcript row, no banner change, no inbox event. The user watched an idle app
+while its machine was busy, and the agent read the silence as a dead device.
+
+The fix has three parts, and the third is the one that changes behaviour:
+
+1. **Heartbeats.** `dispatchDeviceTool` runs `startDeviceHeartbeats` for the
+   life of the call: a `device_tool_heartbeat` to the claiming app every 25s
+   (~3 reports inside the app's 60s bound, ~7 inside a 180s budget). The app
+   answers from its own activity entry — elapsed time, plus what the device is
+   doing (`ShellService.describeProgress()`: a foreground command's elapsed
+   seconds, a background task's output tail). The probe is synchronous and reads
+   only a timestamp and the in-memory registry, so answering a heartbeat cannot
+   stall the status stream.
+2. **Visibility.** `ReportDeviceProgress` stamps the pending entry and publishes
+   `device_progress` to the claiming app and the conversation's viewers.
+3. **A report is evidence of life.** When the dispatch budget expires *and* the
+   app reported progress, the loop must NOT arm the device-unresponsive memo and
+   must NOT send the "device is asleep, offline, app not connected" text. That
+   combination is what poisoned the thread: the memo fast-failed every later
+   device call (and every sub-agent's) for its whole window, while nb03 was busy
+   running the commands it had already reported as running. The in-progress
+   result says "still RUNNING on the user's device", quotes the last report, and
+   forbids a retry — a retry runs the command a second time.
+
+`deviceRegistry.LastProgress` is deliberately **not** gated on `live()`: the
+timeout branch reads it at the deadline instant, where `ExpiresAt` has just
+passed, and a `live()` check would read a busy device as a dead one (observed:
+the memo armed with progress recorded 20ms earlier). Existence is the gate — the
+entry is deleted when the call resolves, so a stale read cannot outlive it.
+Silence ("exists, reported nothing") stays a miss: the memo arms and the
+synthesized result says the device never answered, which is the honest reading,
+and the probe above verifies it before any later call is refused.
+
+Boundary worth stating: the chat path's batch dispatch (one `tool_results` POST,
+no `request_id`) has no progress channel, so a command that outgrows the 90s
+chat watchdog still synthesizes a timeout. The memo-verification probe is what
+keeps that miss from poisoning the thread; extending progress to the chat batch
+is a separate protocol change.
+
+## An executed result outlives the app (P1, durable half)
+
+`ClientOutbox` (`client/lib/api/client_outbox.dart`) persists a device result
+the app EXECUTED whose POST exhausted its retries, keyed by `tool_call_id`, in
+shared preferences — one store, shared with `ChatSessionState`'s chat route.
+Retries (1s + 3s) cover a dead socket inside the dispatch window; a 404 is a
+**reject** (the turn already synthesized its answer, so replaying it duplicates
+a tool row) and is dropped, never stored. A restart, a disposed session, or a
+channel result for a conversation with no open session used to lose the bytes;
+a restarted channel delivers them on `start()` instead of re-running the
+command.
+
+## Invariants
 ## Invariants
 
 - A device tool never runs on the server. The server only routes.
@@ -253,3 +333,11 @@ background when it arms the memo, so a resume does not pay the bound.
 - A viewer must never answer for a call the channel is executing: the
   `device_dispatched` flag plus `dropInFlightDeviceResults` are the two sides
   of that rule.
+- Progress is advisory: it can never resolve, cancel, or extend a call, and a
+  report for another user's request publishes nothing.
+- Reported progress suppresses the unresponsive memo. Silence arms it. The two
+  are distinct facts and the model is told which one happened.
+- An executed result is never re-run to deliver it: it is stored and POSTed.
+  A 404 drops it, so a turn that moved on is never answered twice.
+- Heartbeat sends are best-effort and stop when the app's status client is
+  dropped; a legacy app that never answers behaves exactly as before.

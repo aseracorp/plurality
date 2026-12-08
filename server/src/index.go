@@ -216,6 +216,10 @@ func main() {
 	// the authenticated user.
 	r.HandleFunc("/client/claim", auth.AuthMiddleware(ai.HandleClientClaim)).Methods("POST", "OPTIONS")
 	r.HandleFunc("/chat/device-tool-result/{request_id}", auth.AuthMiddleware(ai.HandleDeviceToolResult)).Methods("POST", "OPTIONS")
+	// Progress reporting for in-flight device calls (P4): the app answers the
+	// server's `device_tool_heartbeat` frames here, and the server republishes
+	// them as `device_tool_progress` to every viewer of that conversation.
+	r.HandleFunc("/chat/device-tool-progress/{request_id}", auth.AuthMiddleware(ai.HandleDeviceToolProgress)).Methods("POST", "OPTIONS")
 
 	// Conversations
 	r.HandleFunc("/conversations", auth.AuthMiddleware(ai.API_ListConversation)).Methods("GET", "OPTIONS")

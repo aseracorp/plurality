@@ -128,6 +128,11 @@ type StatusEvent struct {
 	// DeviceTool is the call payload. Only present with
 	// Type == "device_tool_request".
 	DeviceTool *DeviceToolRequest `json:"device_tool,omitempty"`
+	// DeviceProgress is the app's progress on a call it is executing. Only
+	// present with Type == "device_tool_progress" (server → viewers), sent so a
+	// long-running device call is visible instead of silent. Advisory: it never
+	// resolves, cancels, or extends a call. Old clients ignore the key.
+	DeviceProgress *DeviceProgressInfo `json:"device_progress,omitempty"`
 
 	// ModelSelected is the conversation's current per-conversation settings
 	// snapshot, broadcast on the global status stream so any client with the

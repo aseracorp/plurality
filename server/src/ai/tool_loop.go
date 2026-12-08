@@ -1364,6 +1364,13 @@ func (ar *ActiveRequest) dispatchDeviceTool(ctx context.Context, conversation *u
 	ar.markDeviceDispatched(tc.ID)
 	defer ar.clearDeviceDispatched(tc.ID)
 
+	// Ask the app for progress while we wait (P4). Without this a long device
+	// call is silent on every surface: the sidebar shows a plain tool_use, the
+	// banner shows "running", and a viewer reconnecting mid-call sees nothing.
+	// That silence is what read as "device dead" on 2026-12-07.
+	stopHeartbeats := ar.startDeviceHeartbeats(ctx, requestID, claim.ClientID, deviceHeartbeatInterval)
+	defer stopHeartbeats()
+
 	enrichToolCallMetadata(&tc)
 	msSnap := conversation.ModelSelected
 	// tool_use for any viewer / reconnect (is_server: false — the device runs
@@ -1427,6 +1434,18 @@ func (ar *ActiveRequest) dispatchDeviceTool(ctx context.Context, conversation *u
 		// Same semantics as the stall watchdog: record the miss so the loop
 		// does not burn the whole dispatch budget again on the next call, and
 		// tell the model exactly why so it stops re-issuing device calls.
+		//
+		// A device that REPORTED progress is not an unresponsive device: it was
+		// alive and working, the command just outgrew the dispatch budget.
+		// Arming the memo on that evidence is what fast-failed every later
+		// device call in the thread on 2026-12-07, while nb03 was busy running
+		// the commands. Progress is evidence of life, so it suppresses the memo.
+		if snippet, _, reported := DeviceRegistry.LastProgress(requestID); reported && snippet != "" {
+			utils.Log("[LLMLoop] device channel: %s exceeded %v on %s with progress reported ('%s') — NOT arming the unresponsive memo",
+				tc.Function.Name, timeout, ar.ConversationID, clampProgressText(snippet, 80))
+			synthesizeDeviceWorkInProgress(ctx, ar, conversation, tc, timeout, snippet)
+			return "", false
+		}
 		clientToolTimeouts.note(ar.ConversationID, ar.UserID)
 		utils.Log("[LLMLoop] device channel: %s unanswered for %v on %s — synthesizing timeout result", tc.Function.Name, timeout, ar.ConversationID)
 		synthesizeClientToolResult(ctx, ar, conversation, tc, deviceToolTimeoutError(tc.Function.Name, timeout))
@@ -1484,6 +1503,32 @@ func (ar *ActiveRequest) persistDeviceToolResult(ctx context.Context, conversati
 // states the device-channel cost, not the chat-path one.
 func deviceToolTimeoutError(toolName string, timeout time.Duration) string {
 	return "Error: tool '" + toolName + "' was sent to the user's device over the device channel and the device did not answer within " + timeout.String() + ". The device is asleep, offline, its app is not connected, or the command itself is blocked. Do not retry it from here: use a server-side tool (e.g. system_tools__shell_exec, filesystem_server__fs_read) or hand the work to a conversation the user opens in the app."
+}
+
+// deviceToolWorkInProgressError is the device-channel timeout result when the
+// app DID report progress. The device is alive and working; the command simply
+// outgrew the dispatch budget.
+//
+// Wording matters: the plain timeout text reads "device asleep, offline, app
+// not connected", which an agent acts on by abandoning the device for the rest
+// of the memo window. That is the wrong conclusion for a busy machine, and it
+// was the observed behaviour on 2026-12-07 (nb03 was mid-build on commands that
+// had already been reported as running).
+func deviceToolWorkInProgressError(toolName string, timeout time.Duration, snippet string) string {
+	out := "Error: tool '" + toolName + "' is still RUNNING on the user's device: the device reported progress, so it is alive, but the command exceeded the device channel's " + timeout.String() + " answer budget."
+	if snippet != "" {
+		out += " Last report from the device: " + snippet
+	}
+	out += " The command was NOT abandoned by the device — it keeps running there. Do NOT re-run it (a re-run executes it a second time), and do NOT treat the device as offline. Tell the user the command is still running on their machine, and that its output will not arrive in this run. If you need the result here, ask the user to check the device, or run the command with a shorter scope (operation: start, then poll with status)."
+	return out
+}
+
+// synthesizeDeviceWorkInProgress fills the call with the in-progress wording.
+// Mirrors synthesizeClientToolResult; kept separate so the memo-suppressing
+// timeout path stays readable in dispatchDeviceTool.
+func synthesizeDeviceWorkInProgress(ctx context.Context, ar *ActiveRequest, conversation *utils.Conversation, tc utils.ToolCall, timeout time.Duration, snippet string) {
+	synthesizeClientToolResult(ctx, ar, conversation, tc,
+		deviceToolWorkInProgressError(tc.Function.Name, timeout, clampProgressText(snippet, deviceProgressMaxChars)))
 }
 
 // deviceToolAskModeError explains that an ask-mode tool cannot run unattended.

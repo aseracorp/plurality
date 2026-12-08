@@ -11,6 +11,7 @@ import '../utils/types.dart';
 import 'MCP.dart';
 import 'api.dart';
 import 'client_identity.dart';
+import 'client_outbox.dart';
 import 'client_tool_timeout.dart';
 import 'client_tool_validation.dart';
 import 'filesystem_service.dart';
@@ -21,6 +22,18 @@ import 'skills_service.dart';
 /// Status-frame type carrying a device tool call. Mirrors the server's
 /// `StatusEvent.Type` value (docs/device-channel.md).
 const String deviceToolRequestType = 'device_tool_request';
+
+/// Status frames of the progress protocol (P4). The server SENDS
+/// `device_tool_heartbeat` while it waits on a dispatched call; the app answers
+/// with POST /chat/device-tool-progress/{request_id}, and the server republishes
+/// it as `device_tool_progress` to every viewer of that conversation.
+///
+/// This is what makes a long device call visible. Without it a 55s command
+/// emits nothing between dispatch and result: the user sees an idle app while
+/// its machine is busy, and the agent reads the silence as a dead device
+/// (2026-12-07, conversation e4e93ea594c801b3).
+const String deviceToolHeartbeatType = 'device_tool_heartbeat';
+const String deviceToolProgressType = 'device_tool_progress';
 
 /// Skill tool name, matching the chat path's literal.
 const String retrieveSkillToolName = 'retrieve_skill';
@@ -140,6 +153,17 @@ class DeviceActivityEntry {
 
   bool get isRunning => state == 'running';
 
+  /// "32s" / "2m 5s" — how long this call has been executing. Progress
+  /// reporting and the banner need it: "running" alone cannot tell a call that
+  /// just started from one about to hit the app's 60s bound.
+  String get elapsedLabel {
+    final secs = DateTime.now().difference(at).inSeconds;
+    if (secs < 60) return '${secs}s';
+    final mins = secs ~/ 60;
+    if (mins < 60) return '${mins}m ${secs % 60}s';
+    return '${mins ~/ 60}h ${mins % 60}m';
+  }
+
   /// "shell_client__exec" → "shell(exec)", the chat's namespaced-tool rendering.
   /// Duplicated here rather than imported from `utils/index.dart` on purpose:
   /// that file pulls `rootBundle`, `dart:io` and a conditional web import, and
@@ -154,7 +178,10 @@ class DeviceActivityEntry {
         : '$who (${ellipsize(conversationId, 12)})';
     switch (state) {
       case 'running':
-        return 'Device call running: $displayTool in $label';
+        // Elapsed is the point. An unattended call that has run 50s is a
+        // different fact from one that just started, and this is the only
+        // surface that says so — the server's heartbeat carries this string.
+        return 'Device call running $elapsedLabel: $displayTool in $label';
       case 'done':
         return 'Device call finished: $displayTool in $label';
       case 'refused':
@@ -200,6 +227,20 @@ typedef FsExec = Future<String> Function(
 /// kept so a claim that ever carries `retrieve_skill` dispatches through the
 /// same bounded path as the chat.
 typedef SkillExec = Future<String> Function(String skillName, String? fileName);
+
+/// Progress probe for the app's own device work (P4).
+///
+/// The server sends `device_tool_heartbeat` while it waits on a dispatched
+/// call; the app answers with what it is doing right now. Production
+/// 2026-12-07 (conversation e4e93ea594c801b3): the app's foreground shell bound
+/// is 60s and the server's stall watchdog is 90s, so a long command produced no
+/// event at all — the user saw an idle app while its machine was busy, and the
+/// agent read the silence as a dead device.
+///
+/// Injectable, and required to be cheap and non-blocking: it runs on the UI
+/// isolate inside a heartbeat answer, so a probe that awaits IO would stall the
+/// status stream.
+typedef ProgressText = String Function();
 
 /// Tool-name constants mirrored here so dispatch does not need the service
 /// classes for a name lookup. Keep in sync with `ShellService.toolName` and
@@ -365,6 +406,10 @@ class DeviceChannel {
   /// keeps the claim warm.
   static const Duration claimMinGap = Duration(seconds: 5);
 
+  /// How often the banner refreshes while a device call runs, so elapsed time
+  /// advances on screen. Costs a repaint of one small banner; nothing else.
+  static const Duration _elapsedRefreshInterval = Duration(seconds: 5);
+
   final ApiServiceBridge _api;
   final MCPService _mcp;
   final Future<ShellExec> Function() _shell;
@@ -372,6 +417,9 @@ class DeviceChannel {
   final Future<SkillExec> Function() _skills;
   final DeviceChannelRequest _transport;
   final http.Client? _httpClient;
+
+  /// What this app's device work is doing right now, for heartbeat answers.
+  final ProgressText _progressText;
   final Duration _claimInterval;
   final Duration _claimMinGap;
 
@@ -389,6 +437,21 @@ class DeviceChannel {
   /// and re-running a shell command for a request the server already resolved is
   /// a duplicate mutation.
   final Set<String> _answered = <String>{};
+
+  /// Durable store for results whose POST failed. Shared with ChatService —
+  /// the channel's own in-memory copy died with the isolate, which is the whole
+  /// point of P1: an executed command whose answer was lost makes the server
+  /// synthesize "client did not respond", arm the device-unresponsive memo, and
+  /// fast-fail every later device call.
+  final ClientOutbox _outbox = ClientOutbox.instance;
+
+  /// Progress entries for calls executing right now, keyed by request_id. The
+  /// heartbeat answer reads the elapsed time and any snippet from here; the
+  /// banner shows the same, so a long command is visibly running in the app.
+  final Map<String, DeviceActivityEntry> _inFlight = <String, DeviceActivityEntry>{};
+
+  /// Banner repaint timer, alive only while a call is in flight.
+  Timer? _elapsedTicker;
 
   /// Per-conversation serialisation: requests for one conversation run one at a
   /// time, mirroring the chat path's sequential tool loop (the server runs a
@@ -429,6 +492,7 @@ class DeviceChannel {
     Future<SkillExec> Function()? skillExec,
     DeviceChannelRequest? transport,
     http.Client? httpClient,
+    ProgressText? progressText,
     Duration claimInterval = claimInterval,
     Duration claimMinGap = claimMinGap,
   })  : _api = api ?? const ApiServiceBridge(),
@@ -438,6 +502,7 @@ class DeviceChannel {
         _skills = skillExec ?? _productionSkillExec,
         _transport = transport ?? _defaultTransport,
         _httpClient = httpClient,
+        _progressText = progressText ?? _productionProgressText,
         _claimInterval = claimInterval,
         _claimMinGap = claimMinGap {
     ClientIdentity().init();
@@ -465,8 +530,29 @@ class DeviceChannel {
     if (!AuthService.isConfigured) return;
     _running = true;
     _streamFailures = 0;
+    // Both transports share the durable outbox. The channel can deliver its own
+    // route with a plain POST, so register it; ChatService owns the chat route
+    // (its resume needs the conversation's model selection).
+    _outbox.registerTransport(ClientOutbox.routeDeviceChannel, _sendOutbox);
+    unawaited(_outbox.load().then((_) => _outbox.flush()));
     _connectStream();
     _claimTimer = Timer.periodic(_claimInterval, (_) => _claim());
+  }
+
+  /// Deliver one persisted result. 404 (the loop already synthesized its
+  /// timeout) is a REJECT — the entry is dropped, not replayed into a turn that
+  /// moved on. Anything else stays owed.
+  Future<OutboxOutcome> _sendOutbox(
+    String endpoint,
+    Map<String, dynamic> body,
+  ) async {
+    try {
+      await _transport('POST', endpoint, body);
+      return OutboxOutcome.delivered;
+    } on APIException catch (e) {
+      if (e.statusCode == 404) return OutboxOutcome.rejected;
+      return OutboxOutcome.retryable;
+    }
   }
 
   /// Drop the socket and the renewal timer. The server drops the claim when its
@@ -495,6 +581,9 @@ class DeviceChannel {
     await _dropStream();
     _streamFailures = 0;
     await _connectStream();
+    // A reconnect is the moment the server is reachable again: deliver results
+    // the app executed while the socket was down.
+    await _outbox.flush();
   }
 
   /// Stop and release the notifiers. App shutdown only — the instance is
@@ -503,7 +592,11 @@ class DeviceChannel {
     if (_disposed) return;
     stop();
     _disposed = true;
+    _elapsedTicker?.cancel();
+    _elapsedTicker = null;
+    _outbox.unregisterTransport(ClientOutbox.routeDeviceChannel);
     _activity.clear();
+    _inFlight.clear();
     _answered.clear();
     _convTail.clear();
     _advertised.clear();
@@ -584,10 +677,67 @@ class DeviceChannel {
   /// stream listener would stall the socket read loop for every frame behind it
   /// (statuses, titles, other device calls).
   Future<DeviceToolFrame?> handleStatusEvent(Map<String, dynamic>? json) async {
+    // A heartbeat is the server asking "how is that call going?". Answer it
+    // from the local activity log; never dispatch anything.
+    if (json != null && json['type'] == deviceToolHeartbeatType) {
+      final requestId = json['request_id'];
+      if (requestId is String && requestId.isNotEmpty) {
+        unawaited(_reportProgress(requestId));
+      }
+      return null;
+    }
     final frame = DeviceToolFrame.fromStatusEvent(json);
     if (frame == null) return null;
     unawaited(processFrame(frame));
     return frame;
+  }
+
+  /// Answer one server heartbeat: POST the progress of the call it is waiting
+  /// on. Fire-and-forget and silent on failure — progress is advisory, and a
+  /// report that cannot be sent must never disturb the call it describes.
+  Future<void> _reportProgress(String requestId) async {
+    if (_disposed) return;
+    final entry = _inFlight[requestId];
+    if (entry == null) return; // already answered, or never ours
+    // Elapsed time is the load-bearing part: it is what distinguishes "just
+    // started" from "50s in and about to hit the app's own bound". The probe
+    // adds what the device is actually doing (a background task's output tail)
+    // when the app can know that without blocking.
+    final probe = _progressText();
+    final snippet = probe.isEmpty ? entry.describe() : '${entry.describe()}\n$probe';
+    try {
+      await _transport('POST', 'chat/device-tool-progress/$requestId', {
+        'snippet': snippet,
+      });
+    } catch (_) {
+      // Ignored: 404 means the call already resolved, and any other failure
+      // costs one missed report. The result POST is what must not be lost.
+    }
+  }
+
+  /// Refreshes the banner while a call runs, so "running 40s" reaches the UI.
+  ///
+  /// `_publish` is what repaints, and nothing calls it during a long exec.
+  /// Started when a call enters flight and stopped when the last one leaves,
+  /// so an idle app starts no timer.
+  void _maybeStartElapsedTicker() {
+    if (_disposed || _elapsedTicker != null) return;
+    _elapsedTicker = Timer.periodic(_elapsedRefreshInterval, (_) {
+      if (_disposed || _inFlight.isEmpty) {
+        _elapsedTicker?.cancel();
+        _elapsedTicker = null;
+        return;
+      }
+      for (final e in _inFlight.values) {
+        _publish(e);
+      }
+    });
+  }
+
+  void _maybeStopElapsedTicker() {
+    if (_inFlight.isNotEmpty) return;
+    _elapsedTicker?.cancel();
+    _elapsedTicker = null;
   }
 
   /// Validate, execute, POST — to completion. Public and awaited by tests so one
@@ -866,6 +1016,12 @@ class DeviceChannel {
       entry.detail = 'tool not advertised';
       debugPrint('[DeviceChannel] refused ${frame.name} (not advertised)');
     } else {
+      // Track this call as in-flight so a server heartbeat can be answered
+      // with real elapsed time while the executor runs (P4). Registered
+      // BEFORE execution and cleared in the finally below, so a wedged call is
+      // exactly the case the heartbeat exists to report.
+      _inFlight[frame.requestId] = entry;
+      _maybeStartElapsedTicker();
       final toolCall = ToolCall(
         id: frame.toolCallId.isEmpty ? frame.requestId : frame.toolCallId,
         function: FunctionCallData(
@@ -900,13 +1056,18 @@ class DeviceChannel {
     _publish(entry);
     debugPrint('[DeviceChannel] ${entry.describe()}');
 
+    // No longer in flight: heartbeats for this request must stop answering
+    // with "running", and the elapsed-timer has nothing left to refresh.
+    _inFlight.remove(frame.requestId);
+    _maybeStopElapsedTicker();
+
     final payload = buildResultPayload(
       toolCallId: frame.toolCallId,
       name: frame.name,
       result: result,
       error: error,
     );
-    await _postResult(frame.requestId, payload);
+    await _postResult(frame.requestId, frame.conversationId, payload);
   }
 
   /// Deliver one result, retrying a transient failure.
@@ -925,6 +1086,7 @@ class DeviceChannel {
   /// timeout, and answering a turn that moved on would duplicate a tool row.
   Future<void> _postResult(
     String requestId,
+    String conversationId,
     Map<String, dynamic> payload,
   ) async {
     const delays = [Duration(seconds: 1), Duration(seconds: 3)];
@@ -949,6 +1111,12 @@ class DeviceChannel {
         }
         if (attempt == delays.length) {
           _noteError('result POST $requestId: ${e.message}');
+          // The command RAN and its answer is lost to the network. Persist it:
+          // an app restart used to drop it here, the server synthesized "client
+          // did not respond", and that armed the device-unresponsive memo for
+          // every later call. A 404 already returned above, so this is a
+          // genuinely undeliverable result.
+          await _persistUndelivered(requestId, conversationId, payload);
           return;
         }
         debugPrint(
@@ -958,6 +1126,7 @@ class DeviceChannel {
       } catch (e) {
         if (attempt == delays.length) {
           _noteError('result POST $requestId: $e');
+          await _persistUndelivered(requestId, conversationId, payload);
           return;
         }
         debugPrint(
@@ -974,6 +1143,35 @@ class DeviceChannel {
       if (d['name'] == name) return d;
     }
     return null;
+  }
+
+  /// Persist a result whose POST exhausted its retries.
+  ///
+  /// The command already ran; only its answer is lost. Keeping it on disk is
+  /// what lets a later flush deliver it, instead of the server concluding the
+  /// device is dead and poisoning every later call in the thread.
+  Future<void> _persistUndelivered(
+    String requestId,
+    String conversationId,
+    Map<String, dynamic> payload,
+  ) async {
+    final toolCallId = payload['tool_call_id'] as String? ?? '';
+    if (toolCallId.isEmpty || conversationId.isEmpty) {
+      debugPrint(
+        '[DeviceChannel] cannot persist result for $requestId — '
+        'no conversation id known',
+      );
+      return;
+    }
+    await _outbox.add(OutboxEntry(
+      toolCallId: toolCallId,
+      requestId: requestId,
+      conversationId: conversationId,
+      name: payload['name'] as String? ?? '',
+      payload: payload,
+      route: ClientOutbox.routeDeviceChannel,
+      at: DateTime.now(),
+    ));
   }
 
   /// Execute through the same bounded executors the chat path uses. The outer
@@ -1084,6 +1282,18 @@ class DeviceChannel {
 
   static Future<ShellExec> _productionShellExec() async =>
       ShellService().executeShellExec;
+
+  /// Production progress probe: what the device shell is doing right now.
+  /// Synchronous and bounded by construction — it reads a timestamp and the
+  /// in-memory background-task registry, never the filesystem and never a
+  /// process, so answering a heartbeat cannot stall the status stream.
+  static String _productionProgressText() {
+    try {
+      return ShellService().describeProgress();
+    } catch (_) {
+      return '';
+    }
+  }
 
   static Future<FsExec> _productionFsExec() async =>
       (String? root, Map<String, dynamic> args, bool isRead) => isRead

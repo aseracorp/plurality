@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:plurality/api/MCP.dart';
 import 'package:plurality/api/client_identity.dart';
+import 'package:plurality/api/client_outbox.dart';
 import 'package:plurality/api/device_channel.dart';
 import 'package:plurality/auth/auth-service.dart';
 import 'package:plurality/utils/types.dart';
@@ -249,6 +250,11 @@ void main() {
     // Identity is the local hostname on desktop and is read by the claim body;
     // resetForTest() clears it, so re-init before every case.
     await ClientIdentity().init();
+    // The durable outbox is a process-wide singleton on a shared storage key,
+    // and `start()` flushes whatever is stored. Without clearing, a case that
+    // persists an undeliverable result leaks it into the next case's start() as
+    // an extra result POST to the same endpoint.
+    await ClientOutbox.instance.clear();
     transport = _FakeTransport();
     executors = _FakeExecutors();
     bridge = _FakeBridge(folder: r'C:\Code\Outlook');
