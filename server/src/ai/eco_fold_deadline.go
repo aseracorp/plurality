@@ -118,6 +118,17 @@ func foldSummariserDeadlineMissed(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
+	// The streamed path's equivalent of a ceiling: the engine stopped sending.
+	// Wiring this is not cosmetic — without it the gate below never engages on a
+	// stalled engine and the loop this file exists to stop comes back silently,
+	// because a stalled stream is now the NORMAL way a summary fails to finish.
+	//
+	// context.Canceled is deliberately NOT in this list: a cancelled turn or a
+	// shutting-down server teaches nothing about affordability, and recording it
+	// would silence the summariser because someone pressed stop.
+	if errors.Is(err, ErrStreamIdleTimeout) {
+		return true
+	}
 	// net/http re-wraps a mid-flight deadline into a *url.Error whose message
 	// carries the phrase and loses the sentinel, so the string is the only
 	// thing left to test.

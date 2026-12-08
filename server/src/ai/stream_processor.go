@@ -25,6 +25,15 @@ import (
 // A zero-byte idle timeout must never be treated as a clean end-of-stream.
 var ErrStreamIdleTimeout = errors.New("SSE stream idle timeout (no bytes received)")
 
+// ErrStreamTruncated means a stream delivered chunks and then ended without the
+// [DONE] sentinel.
+//
+// It is deliberately NOT ErrStreamIdleTimeout. An idle timeout says the engine
+// stopped working, which is what a fold's affordability memory keys on; a
+// truncated stream says the CONNECTION died, which teaches nothing about whether
+// the prefix is affordable and must not silence the summariser on the next fold.
+var ErrStreamTruncated = errors.New("SSE stream ended before [DONE]")
+
 // StreamProcessor reads an LLM streaming response and writes events to an ActiveRequest.
 // It accumulates text and tool calls, broadcasts SSE events, and returns the
 // assembled assistant Message when the stream ends.
@@ -544,6 +553,73 @@ func (sp *StreamProcessor) ProcessStandardStream(ctx context.Context, response i
 		return sp.buildAssistantMessage(), err
 	}
 	return sp.buildAssistantMessage(), nil
+}
+
+// newSSEIdleReader wraps a streaming response body so a provider that accepted
+// the request (200 OK) and then stops sending bytes cannot wedge whoever reads
+// it. Any SSE consumer should reach for this rather than opening the body
+// directly: idleTimeoutReader's history is the "stuck 80-200 min per crash
+// dump" stall, and it also unblocks the instant the run context is cancelled.
+func newSSEIdleReader(ctx context.Context, body io.Reader, idle time.Duration) *idleTimeoutReader {
+	return &idleTimeoutReader{ctx: ctx, r: body, timeout: idle}
+}
+
+// readStandardSSE frames and parses an OpenAI-compatible SSE stream, handing
+// every parsed chunk to onChunk, and reports whether the stream reached its
+// [DONE] sentinel.
+//
+// This is the shared half of streaming: the idle bound, the `data: ` framing
+// and the [DONE] rule live here so a second consumer of the same wire format
+// cannot drift from the rules the live chat path already follows.
+//
+// A body that ends WITHOUT [DONE] is reported as false, not finished. The
+// caller decides what that costs:
+//
+//   - the fold summariser treats it as an error (ErrStreamTruncated) and falls
+//     back to the machine render, because it STORES what it read — a half-read
+//     context summary that looks complete would be saved as the whole thing.
+//   - ProcessStandardStream keeps its long-standing behaviour of keeping the
+//     partial answer, which is right for a live turn (the user saw the tokens
+//     that arrived) and is NOT changed here.
+//
+// That asymmetry is deliberate and is the one thing not shared between the two
+// consumers. Unifying it would change live-chat semantics, so it needs its own
+// change and its own tests.
+func readStandardSSE(ctx context.Context, body io.Reader, idle time.Duration,
+	onChunk func(AIChunk)) (bool, error) {
+
+	scanner := bufio.NewScanner(newSSEIdleReader(ctx, body, idle))
+	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		default:
+		}
+
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+
+		jsonData := strings.TrimPrefix(line, "data: ")
+		if jsonData == "[DONE]" {
+			return true, nil
+		}
+
+		var chunk AIChunk
+		if err := json.Unmarshal([]byte(jsonData), &chunk); err != nil {
+			utils.Error("[SSE] Error parsing chunk", err)
+			continue
+		}
+		if onChunk != nil {
+			onChunk(chunk)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 // idleTimeoutReader wraps an io.Reader so every Read gives up if no byte arrives
