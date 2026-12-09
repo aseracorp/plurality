@@ -146,6 +146,32 @@ func summaryStreamIdleTimeout(model string) time.Duration {
 // them come through GenerateCheckpointSummaryFromRequest. Streaming is decided
 // here, once, so no builder can forget it and the two paths cannot drift.
 func postSummaryRequest(ctx context.Context, req StandardChatRequest) (string, error) {
+	// THE FOLD QUEUES BEHIND THE USER, LIKE EVERY OTHER LLM CALL.
+	//
+	// The chat path serialises on the capacity-1 GPU slot
+	// (utils.DoLLMHTTPWithRetryHeld, held across the whole stream for a
+	// slow-prefill model). The fold's summariser went straight to
+	// summaryStreamClient.Do (see the note at the top of eco_summarize.go:
+	// deliberately no retry storm) and so skipped the slot along with the
+	// serialisation. On a single-KV-slot backend that is not a smaller cost, it
+	// is the same cost paid by whoever is not holding the slot — measured live
+	// the morning of 2026-12-09, one GPU, one owner, one two-message
+	// conversation: ttfb 153278ms, then 146951ms, then a completion that
+	// returned 0 bytes at 300s, while a fold replayed 183K tokens
+	// (msgs=260, tok_out=7416, total_ms=320353) against the same engine.
+	//
+	// Acquiring here, at the ONE post point every fold shape comes through, is
+	// what makes "no builder can forget it" true of the slot as well as of
+	// streaming. Cloud models are excluded on purpose: CloudLLMSem exists
+	// precisely so a slow local prefill never sits in front of a hosted call
+	// (see utils.CloudLLMSem), and a fold summarised by a cloud model contends
+	// with nothing on this box.
+	if isSlowPrefillModel(strings.ToLower(req.Model)) {
+		if err := utils.AcquireLLMSlot(ctx); err != nil {
+			return "", fmt.Errorf("the fold summariser never got the model slot: %w", err)
+		}
+		defer utils.ReleaseLLMSlot()
+	}
 	if summaryStreamed() {
 		req.Stream = true
 		// Ask for the usage chunk: it is where prompt/completion token counts

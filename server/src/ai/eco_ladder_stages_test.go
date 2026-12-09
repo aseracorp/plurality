@@ -112,30 +112,117 @@ func (s *stageSpy) padTo(marker, endMarker string, ceilChars, overChars int) str
 // success paths that have never run in production had no test either, so
 // "stages 2 and 3 exist" was unverified in code and in the field at once.
 //
-// The fixture is sized so each stage's arithmetic fires: a small window (small
-// target), no tool schemas (stage 2's body must fit the window — at the live
-// 28395 tokens of schemas it cannot, and that is a separate, real defect), and
-// answers padded past the projection bar.
-func TestFoldLadderReachesStage2AndStage3(t *testing.T) {
+// The fixture is sized so each stage's arithmetic fires: a window whose
+// keep-level sits ABOVE the live tail the fold leaves (so the archive is the
+// fat part and the target ALLOWS the archive stages — the shape
+// archiveShrinkIsTheLever must let through), no tool schemas (stage 2's body
+// must fit the window — at the live 28395 tokens of schemas it cannot, and that
+// is a separate, real defect), a fat prior (a conversation already folded once,
+// so the archive really is the bulk), and a two-row tail.
+func TestFoldLadderReachesStage2AndStage3WhenTheArchiveIsTheFatPart(t *testing.T) {
 	ctx, _, convID := ucDB(t)
-	model := ucSeedActionModel(t, "uc-ladder-all3", 8_192, nil)
+	model := ucSeedActionModel(t, "uc-ladder-reach", 12_288, nil)
 
-	hist := ucHistory("ladder", 20, 1_200)
+	hist := ucHistory("reach", 20, 1_500)
 	ucPush(t, ctx, convID, hist...)
 	view := ucLLMView(t, ctx, convID)
 	conv := ucConvOf(t, ctx, convID, view, model)
 
 	spy := &stageSpy{userRows: ucUserTexts(view)}
-	// ceiling ~= foldedChars/2/3, target ~= (window-4096-10240-4096)*2/3+4096.
-	// The fixture's folded range is the bulk of the history; pad to 90 % of the
-	// ceiling and the answer is over the target for an 8192-token window.
-	spy.t1 = func() string { return spy.padTo("STAGE1-COMPRESSED: 4c88", "STAGE1-SECTION-END-4c88", 3300, 1) }
-	spy.t2 = func() string { return spy.padTo("STAGE2-SUMMARY: 9f01", "STAGE2-SECTION-END-9f01", 3300, 1) }
+	// Stage 1 comes back small: the archive is what needs shrinking, not this
+	// fold's section, so the projection stays over the target on the prior's size.
+	spy.t1 = func() string { return spy.padTo("STAGE1-COMPRESSED: 4c88", "STAGE1-SECTION-END-4c88", 1_500, 1) }
+	spy.t2 = func() string { return spy.padTo("STAGE2-SUMMARY: 9f01", "STAGE2-SECTION-END-9f01", 1_500, 1) }
 	spy.t3 = func(body string) string {
-		// Answer the stage-3 grammar: delete an entry by its FIRST LINE, add one
-		// ultracave entry that carries the surviving facts.
 		return "- STAGE1-COMPRESSED: 4c88\n+ [done] stage 1's range was compressed, then stage 2 summarised it; see module_0.go"
 	}
+	srv := httptest.NewServer(http.HandlerFunc(spy.serve))
+	t.Cleanup(srv.Close)
+	oldBase := LiteLLMBaseURL
+	LiteLLMBaseURL = srv.URL
+	prevReady := litellmReady.Load()
+	litellmReady.Store(true)
+	t.Cleanup(func() {
+		LiteLLMBaseURL = oldBase
+		litellmReady.Store(prevReady)
+	})
+
+	// The fat prior: this conversation has been folded before, and its archive is
+	// now the fat part of the prompt. keep=2 leaves a two-row live tail, so the
+	// tail sits under the keep-level and the archive is the only lever.
+	fatPrior := strings.Repeat("ARCHIVE LINE for an earlier fold.\n", 3_000)
+	folded, err := CompactConversationMachineOnly(ctx, convID, view, fatPrior, 2, ucTarget(conv, model))
+	if err != nil {
+		t.Fatalf("fold: %v", err)
+	}
+	if folded == 0 {
+		t.Fatal("fold removed 0 rows")
+	}
+	seen := spy.seen()
+	t.Logf("stage calls in order: [%s] rows=%d", seen, folded)
+	if !strings.Contains(seen, "1") {
+		t.Fatal("stage 1 never ran")
+	}
+	if !strings.Contains(seen, "2") {
+		t.Fatalf("stage 2 never ran (calls=[%s]) while the tail is under the keep-level and the archive is over it — the target must ALLOW it here", seen)
+	}
+	if !strings.Contains(seen, "3") {
+		t.Fatalf("stage 3 never ran (calls=[%s]): the archive after stage 2 is still over the target", seen)
+	}
+	// NO-ERASURE ACROSS STAGES. Stage 2 ends in RewriteCheckpointSummary, a
+	// FULL-STATE replacement of the archive text. Pre-fix it was handed the
+	// PRE-FOLD prior as its prior, so its rewrite deleted the section stage 1 had
+	// just written — and after the fold that section is the ONLY record of the
+	// rows that left the context.
+	var sawStage1InStage2 bool
+	for _, b := range spy.bodiesFor("2") {
+		if strings.Contains(b, "STAGE1-SECTION-END-4c88") {
+			sawStage1InStage2 = true
+		}
+	}
+	if !sawStage1InStage2 {
+		t.Fatal("stage 2's request did not carry stage 1's section: its rewrite of the archive " +
+			"erases the only record of the rows the fold just evicted")
+	}
+	// Stage 3's edits must apply to the archive the model was SHOWN. With a
+	// 104874-char roll-up the prefix replay caps what it ships, so "was shown"
+	// is checked on the stored chain the builder reads, not on the request body.
+	chainAfter2 := PriorSummaryFromView(ucLLMView(t, ctx, convID))
+	if !strings.Contains(chainAfter2, "STAGE2-SECTION-END-9f01") {
+		t.Fatal("stage 2's summary never reached the stored archive, so stage 3 was asked to edit text that does not exist")
+	}
+	stored := ucSummaryText(t, ctx, convID)
+	if !strings.Contains(stored, "[done] stage 1's range was compressed") {
+		t.Fatalf("stage 3's compaction entry is not what stores:\n%s", headRunes([]byte(stored), 400))
+	}
+	if strings.Contains(stored, "STAGE1-COMPRESSED: 4c88") {
+		t.Fatal("stage 3's delete did not apply: the deleted entry is still in the archive")
+	}
+}
+
+// TestFoldLadderStopsAtStage1WhenTheArchiveIsNotTheFatPart is the live shape,
+// pinned (conv 968e6f85aa33fe06c2beee68, 2026-12-09 09:07:10 -> 09:26:13).
+//
+// Stage 1 left the view at 77285 tokens against target 50000, with 68 live rows
+// — the overshoot was in the tail the fold LEAVES, not in the archive. The old
+// gate asked only "still over target?", so it sent stage 2 (a 260-message replay,
+// 7416 output tokens, 320s) and then stage 3, which died on
+// "context deadline exceeded". Nineteen minutes, one row folded, and the archive
+// was never the problem.
+//
+// So: stage 1 runs, the target refuses stage 2, no rewrite happens, and stage 1's
+// roll-up is what stores.
+func TestFoldLadderStopsAtStage1WhenTheArchiveIsNotTheFatPart(t *testing.T) {
+	ctx, _, convID := ucDB(t)
+	model := ucSeedActionModel(t, "uc-ladder-stage1only", 8_192, nil)
+
+	hist := ucHistory("ladder1", 20, 1_200)
+	ucPush(t, ctx, convID, hist...)
+	view := ucLLMView(t, ctx, convID)
+	conv := ucConvOf(t, ctx, convID, view, model)
+
+	spy := &stageSpy{userRows: ucUserTexts(view)}
+	spy.t1 = func() string { return spy.padTo("STAGE1-COMPRESSED: 4c88", "STAGE1-SECTION-END-4c88", 3300, 1) }
 	srv := httptest.NewServer(http.HandlerFunc(spy.serve))
 	t.Cleanup(srv.Close)
 	oldBase := LiteLLMBaseURL
@@ -159,45 +246,12 @@ func TestFoldLadderReachesStage2AndStage3(t *testing.T) {
 	if !strings.Contains(seen, "1") {
 		t.Fatal("stage 1 never ran")
 	}
-	if !strings.Contains(seen, "2") {
-		t.Fatalf("stage 2 never ran (calls=[%s]): the projection after stage 1 did not cross the target", seen)
+	if strings.Contains(seen, "2") || strings.Contains(seen, "3") {
+		t.Fatalf("the target must decide: with the live tail over the keep-level, neither archive stage may run (calls=[%s])", seen)
 	}
-	if !strings.Contains(seen, "3") {
-		t.Fatalf("stage 3 never ran (calls=[%s]): the archive after stage 2 did not cross the target", seen)
-	}
-	// NO-ERASURE ACROSS STAGES. Stage 2 ends in RewriteCheckpointSummary, a
-	// FULL-STATE replacement of the archive text. Pre-fix it was handed the
-	// PRE-FOLD prior as its prior, so its rewrite deleted the section stage 1 had
-	// just written - and after the fold that section is the ONLY record of the
-	// rows that left the context. The fix passes the chain stage 1 wrote, so
-	// stage 2's request must show stage 1's section.
-	var sawStage1InStage2 bool
-	for _, b := range spy.bodiesFor("2") {
-		if strings.Contains(b, "STAGE1-SECTION-END-4c88") {
-			sawStage1InStage2 = true
-		}
-	}
-	if !sawStage1InStage2 {
-		t.Fatal("stage 2's request did not carry stage 1's section: its rewrite of the archive " +
-			"erases the only record of the rows the fold just evicted")
-	}
-	// Stage 3's edits must apply to the archive the model was SHOWN: the bounded
-	// chain, which for this fixture is the model's own stage-2 output.
-	var sawStage2InStage3 bool
-	for _, b := range spy.bodiesFor("3") {
-		if strings.Contains(b, "STAGE2-SECTION-END-9f01") {
-			sawStage2InStage3 = true
-		}
-	}
-	if !sawStage2InStage3 {
-		t.Fatal("stage 3's request did not carry the archive stage 2 wrote")
-	}
-
+	// Stage 1's work stands: refused stages store nothing and rewrite nothing.
 	stored := ucSummaryText(t, ctx, convID)
-	if !strings.Contains(stored, "[done] stage 1's range was compressed") {
-		t.Fatalf("stage 3's compaction entry is not what stores:\n%s", headRunes([]byte(stored), 400))
-	}
-	if strings.Contains(stored, "STAGE1-COMPRESSED: 4c88") {
-		t.Fatal("stage 3's delete did not apply: the deleted entry is still in the archive")
+	if !strings.Contains(stored, "STAGE1-COMPRESSED: 4c88") {
+		t.Fatalf("stage 1's roll-up was not what stored:\n%s", headRunes([]byte(stored), 400))
 	}
 }
