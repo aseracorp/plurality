@@ -1740,6 +1740,57 @@ func stage1Accept(added, replayed int, llmText string, foldable []utils.Message,
 	return ""
 }
 
+// archiveShrinkIsTheLever names why a stage that shrinks ONLY the archive
+// (stage 2's summary, stage 3's edit-list) may not run: "" when it may. Same
+// shape as stage1Accept, for the same reason - the reason goes in the log.
+//
+// ONE RULE, measured against the target, and it is what makes the target
+// DECISIVE rather than merely informative: THE ARCHIVE MUST BE OVER THE ROOM
+// THE TAIL LEAVES. room = target - tail is the space the archive may occupy for
+// the post-fold view to land on the keep-level. An archive smaller than that is
+// not the fat part, and no answer either stage writes can bring the view down:
+// the overshoot belongs to the live tail, which neither stage can touch. An
+// archive bigger than it IS the fat part, and these are the only stages that
+// shrink it.
+//
+// The reachability case falls out of the rule: a tail at or over the keep-level
+// leaves room <= 0, so no archive of any size fits under it. It is stated as the
+// archive's own bar rather than as a tail bar because that is the question these
+// stages answer, and because a tail-only framing would refuse the healthy
+// escalation too - an archive of 400000 chars against 90000 chars of room must
+// run.
+//
+// THE LIVE FAILURE this refuses (conv 968e6f85aa33fe06c2beee68, 2026-12-09,
+// 09:07:10 -> 09:26:13: nineteen minutes on a fold that removed ONE row). Stage
+// 1 replayed 258 messages (1167 out, ttfb 219s) and projected the view at 77285
+// tokens against target 50000, with 68 live rows. The old gate asked only "is it
+// still over target?", which is true for EVERY possible summary once the tail
+// alone is over it - so stage 2 ran: a second replay of 260 messages, cache_hit
+// 100%, 7416 output tokens, 320s. Its answer could only GROW the archive
+// (append-only, by design), so it landed further over target, and the same gate
+// sent stage 3 after it, which died on "[EcoSummary] streamed summary failed:
+// context deadline exceeded". Two calls and a timeout bought nothing the target
+// could ever credit.
+//
+// What the stages buy when the lever IS the archive: a smaller archive, so the
+// NEXT fold's boundary sits deeper and the fold after that leaves a shorter
+// tail. That is the job these stages have. It is not the job of a fold whose
+// live tail is already the fat part.
+func archiveShrinkIsTheLever(archiveChars, tailChars, targetChars int) string {
+	if targetChars <= 0 {
+		// No configured keep-level: nothing to be decisive about.
+		return ""
+	}
+	room := targetChars - tailChars
+	if room <= 0 {
+		return fmt.Sprintf("the live tail the fold leaves is %d chars, at or over the %d-char keep-level, so no archive of any size fits under it", tailChars, targetChars)
+	}
+	if archiveChars <= room {
+		return fmt.Sprintf("the archive is %d chars and the room the tail leaves is %d (keep-level %d minus tail %d), so the archive is not the fat part - shrinking it cannot close a gap the live tail owns", archiveChars, room, targetChars, tailChars)
+	}
+	return ""
+}
+
 // escalateSummarise is STAGE 2, and the stage 3 gate.
 //
 // Stage 2 sends the SAME prefix (the fold-start replay, cache-hot from stage
@@ -1752,6 +1803,18 @@ func stage1Accept(added, replayed int, llmText string, foldable []utils.Message,
 // archive by edit (addendum protocol), in this same pass, one call. Neither
 // stage chains further: each returns, and the next tick re-evaluates.
 func escalateSummarise(ctx context.Context, conversationID string, messages []utils.Message, foldFrom int, model utils.Model, payload ChatPayload, priorSummary string, ceiling, foldedChars, tailChars, targetChars int) (int, error) {
+	// THE TARGET DECIDES WHETHER THIS STAGE RUNS AT ALL, from two numbers
+	// only the caller holds: the tail it measured, and the archive this stage
+	// would rewrite. `priorSummary` IS that archive - the chain stage 1 just
+	// wrote, not the pre-fold prior (see the call site above). Asking a stage
+	// to judge its own odds without them is how it came to replay 260 messages
+	// against a gap it had no lever on. Checked BEFORE the request is built,
+	// because the request IS the cost: stage 1's prefix is already warm, so
+	// this call is the cheapest possible way to do something impossible.
+	if reason := archiveShrinkIsTheLever(len(priorSummary), tailChars, targetChars); reason != "" {
+		utils.Log("[Eco] conv %s stage 2 not invoked (%s) - stage 1's roll-up stands, and the view comes down on a later fold's boundary, not on a summary of an archive that is not the fat part", conversationID, reason)
+		return 1, nil
+	}
 	// Stage 1's write is committed by now, so the archive on disk is the chain
 	// stage 1 wrote. Re-read the LLM-facing view and build the summariser's
 	// conversation from THAT, not from the caller's pre-fold slice.
@@ -1823,6 +1886,12 @@ func escalateSummarise(ctx context.Context, conversationID string, messages []ut
 	utils.Log("[Eco] stage 2 LLM summary (delta): +%d chars (replay stripped %d) -> roll-up %d chars vs target %d",
 		added2, rep2, len(chain), targetChars)
 	if tailChars+len(chain) <= targetChars {
+		return 1, nil
+	}
+	// STAGE 3's gate is the SAME lever test, run on the archive this pass
+	// produced: stage 3 edits that text and nothing else.
+	if reason := archiveShrinkIsTheLever(len(chain), tailChars, targetChars); reason != "" {
+		utils.Log("[Eco] conv %s stage 3 not invoked (%s) - the archive came out at %d chars, the most any edit-list can buy this turn", conversationID, reason, len(chain))
 		return 1, nil
 	}
 	// STAGE 3: the archive is the fat part. Compact it by edit, one call.
