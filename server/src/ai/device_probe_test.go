@@ -31,9 +31,11 @@ func TestDeviceProbePolicy(t *testing.T) {
 		{"locked chat with armed memo probes", true, false, false, true, true, true},
 		// Outside the memo window the call is dispatched normally — no ping.
 		{"memo not armed: nothing to rescue", true, false, false, true, false, false},
-		// A streaming client owns execution; its chat path (park, watchdog,
-		// approval) is untouched, and probing it would race the turn.
-		{"stream attached: no probe", true, true, false, true, true, false},
+		// The streaming path is the common one (the app streams the chat it
+		// locks). One wedged call armed the memo, and dispatching the next
+		// one into the wedge costs 90s + a provider round-trip; the probe
+		// costs 20s and clears the memo when the app is alive.
+		{"stream attached + armed memo: probe", true, true, false, true, true, true},
 		// ask mode needs a human click; a probe would execute it unattended.
 		{"ask mode: never probe", true, false, true, true, true, false},
 		// The claim's app is not the conversation's owner: pinging it answers a

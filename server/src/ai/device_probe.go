@@ -53,9 +53,17 @@ const deviceProbeArguments = `{"command":"echo plurality-device-probe","operatio
 // normally, which is already a probe of sorts; inside it, this is the difference
 // between "the device is dead" and a two-second check of whether it is.
 func deviceProbePolicy(advertised, hasConversationClient, askMode, lockedToClaim, memoArmed bool) bool {
-	if !advertised || hasConversationClient || askMode || !lockedToClaim {
+	if !advertised || askMode || !lockedToClaim {
 		return false
 	}
+	// The streaming path needs the probe too (production 2026-12-11, this
+	// thread): the app streams the chat, ONE device call wedges its isolate,
+	// the watchdog arms the memo, and every later call dispatches into the
+	// same wedge - 90s stall + a provider round-trip per iteration, with no
+	// probe, because !hasConversationClient excluded the streaming path from
+	// the memo check entirely. A chat streaming from the CLAIMING app is the
+	// same app: when the memo is armed, ping it before paying the stall.
+	_ = hasConversationClient
 	return memoArmed
 }
 
