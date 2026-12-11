@@ -632,7 +632,7 @@ func (ar *ActiveRequest) RunLLMLoop(ctx context.Context, conversation utils.Conv
 					// gamble — a device that is truly wedged re-arms the memo
 					// via the watchdog, so the worst case is one probe per
 					// window, not one per iteration.
-					if advertised && !hasConversationClient && clientToolTimeouts.recentlyTimedOut(ar.ConversationID, ar.UserID) {
+					if advertised && clientToolTimeouts.recentlyTimedOut(ar.ConversationID, ar.UserID) {
 						// "The device is dead" is only honest if the device is
 						// actually unreachable. When this conversation is locked to
 						// the app holding the live claim, that app is ONLINE — it
@@ -657,7 +657,7 @@ func (ar *ActiveRequest) RunLLMLoop(ctx context.Context, conversation utils.Conv
 							}
 						}
 						msg := clientToolDeviceUnresponsive(tc.Function.Name)
-						utils.Log("[LLMLoop] client tool %s skipped for %s: device timed out within the last %v", tc.Function.Name, ar.ConversationID, clientToolTimeoutMemoWindow)
+						utils.Log("[LLMLoop] client tool %s skipped for %s: device timed out within the last %v (stream attached: %v)", tc.Function.Name, ar.ConversationID, clientToolTimeoutMemoWindow, hasConversationClient)
 						synthesizeClientToolResult(ctx, ar, &conversation, tc, msg)
 						continue
 					}
