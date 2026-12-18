@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 
+import '../../utils/textsafe.dart';
+
 /// Tools whose arguments should render as a git-diff-style preview rather
 /// than a raw JSON dump. Both server and device variants share the same
 /// arg shape (op + path + old_text/new_text/content/dest_path).
@@ -193,6 +195,19 @@ class _PathHeader extends StatelessWidget {
   }
 }
 
+/// One diff side, bounded. `content` / `new_text` arguments are unbounded
+/// tool payloads — a 40 KB `fs_write` renders 40 KB of monospace `SelectableText`
+/// widgets, and that is the input the Windows engine dies on (0xc0000409 in
+/// flutter_windows.dll). Keep the informative head, say what was dropped; the
+/// full text is still in the tool call for the model.
+String _diffSide(String text, {int maxLines = 200, int maxChars = 6000}) {
+  final capped = capForRender(text, maxChars: maxChars);
+  final lines = capped.split('\n');
+  if (lines.length <= maxLines) return capped;
+  final kept = lines.take(maxLines).join('\n');
+  return '$kept\n… ${lines.length - maxLines} Zeilen gekürzt …';
+}
+
 class _DiffBlock extends StatelessWidget {
   final String text;
   final String sign;
@@ -210,7 +225,7 @@ class _DiffBlock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final lines = text.split('\n');
+    final lines = _diffSide(text).split('\n');
     return Container(
       decoration: BoxDecoration(
         color: background,

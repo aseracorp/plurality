@@ -150,4 +150,51 @@ void main() {
     }
     expect(isWellFormedUtf16(firstGrapheme(s)), isTrue);
   });
+
+  group('capForRender', () {
+    test('a string within the bound is returned unchanged', () {
+      const s = 'a tool result, short';
+      expect(capForRender(s), s);
+      expect(capForRender(s, maxChars: s.length), s);
+      expect(capForRender(s, maxChars: 10), isNot(s),
+          reason: 'below the bound the cap applies, it is not a no-op');
+    });
+
+    test('an oversized string keeps head and tail and names the drop', () {
+      final s = List.filled(20000, 'x').join();
+      final out = capForRender(s, maxChars: 1000);
+      expect(out.length, lessThanOrEqualTo(1100));
+      expect(out, startsWith('xxxx'));
+      expect(out, endsWith('xxxx'));
+      expect(out, contains('gekürzt'));
+      expect(out, contains('${s.length - 960}'));
+    });
+
+    test('maxChars <= 0 disables the cap (callers opt out explicitly)', () {
+      final s = 'y' * 5000;
+      expect(capForRender(s, maxChars: 0), s);
+    });
+
+    test('the cut never lands inside a surrogate pair', () {
+      final s = '💾' * 5000;
+      expect(isWellFormedUtf16(capForRender(s, maxChars: 100)), isTrue);
+    });
+  });
+
+  group('capForTransport', () {
+    test('results at the bound travel untouched', () {
+      final s = 'z' * transportCapChars;
+      expect(capForTransport(s), s);
+    });
+
+    test('a huge MCP reply is bounded, head and tail kept, and marked', () {
+      final s = 'q' * (transportCapChars * 3);
+      final out = capForTransport(s);
+      expect(out.length, lessThanOrEqualTo(transportCapChars + 80));
+      expect(out, startsWith('qqqq'));
+      expect(out, endsWith('qqqq'));
+      expect(out, contains('truncated'));
+      expect(out, contains('$transportCapChars'));
+    });
+  });
 }

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+
+import '../../utils/textsafe.dart';
 import '../../utils/types.dart';
 import '../../utils/index.dart' show formatToolDisplayName;
 import 'dart:convert';
@@ -223,7 +225,7 @@ class ToolCallBadge extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           SelectableText(
-            resultMessage?.textContent ?? '(pending...)',
+            capForRender(resultMessage?.textContent ?? '(pending...)'),
             style: TextStyle(
               fontSize: 13.0,
               fontFamily: 'monospace',
@@ -234,11 +236,18 @@ class ToolCallBadge extends StatelessWidget {
       );
     }
 
+    // The raw argument string and the result are unbounded payload sizes:
+    // an fs_write `content` of 40 KB or a shell result echoing a 186 KB
+    // attachment lands here verbatim. Rendering them whole is the input the
+    // Windows engine aborts on (0xc0000409 in flutter_windows.dll), and the
+    // tail of such a dump is not readable in a preview anyway.
     return SelectableText(
-      "Tool: ${formatToolDisplayName(toolCall.function.name)}\n"
-      "Arguments: ${toolCall.function.arguments}\n"
-      "------------------\n"
-      "${resultMessage?.textContent ?? '(pending...)'}",
+      capForRender(
+        "Tool: ${formatToolDisplayName(toolCall.function.name)}\n"
+        "Arguments: ${toolCall.function.arguments}\n"
+        "------------------\n"
+        "${resultMessage?.textContent ?? '(pending...)'}",
+      ),
       style: TextStyle(
         fontSize: 14.0,
         color: isDarkMode ? Colors.white : Colors.black,

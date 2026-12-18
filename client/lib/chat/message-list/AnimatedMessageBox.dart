@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+
+import '../../utils/textsafe.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/services.dart';
@@ -165,6 +167,12 @@ class _AnimatedMessageBoxState extends State<AnimatedMessageBox>
   }) {
     return SelectionArea(
       child: MarkdownBody(
+        // A streamed assistant message can grow past 100 KB (a long code
+        // dump). MarkdownBody lays the whole string out in one sliver; on
+        // Windows that load aborts the process (0xc0000409 in
+        // flutter_windows.dll). 60k chars is far past anything readable in a
+        // chat bubble, and the raw text stays on the message for copy/TTS.
+        data: capForRender(widget.text, maxChars: messageRenderCapChars),
         softLineBreak: true,
         onTapLink: (text, url, title) {
           if (url == null) return;
@@ -190,7 +198,6 @@ class _AnimatedMessageBoxState extends State<AnimatedMessageBox>
             mini: widget.mini,
           ),
         },
-        data: widget.text,
         styleSheet: MarkdownStyleSheet(
           p: TextStyle(
             color: widget.isBot ? botFG : Colors.white,

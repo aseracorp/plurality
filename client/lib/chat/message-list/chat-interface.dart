@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart'
 import 'package:plurality/chat/message-list/attachments.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import '../snackbar.dart';
+import '../../utils/textsafe.dart';
 import 'package:flutter/material.dart';
 import 'dart:convert';
 import '../../utils/types.dart';
@@ -1940,9 +1941,13 @@ class _ToolApprovalBannerState extends State<ToolApprovalBanner> {
     try {
       final args = Map<String, dynamic>.from(jsonDecode(argsJson));
       if (args.isEmpty) return '';
-      return args.entries.map((e) => '${e.key}: ${e.value}').join('\n');
+      // Per-value bound: a tool arg can carry a whole file (`content`), and
+      // the badge renders every arg of every tool call in the transcript.
+      return args.entries
+          .map((e) => '${e.key}: ${capForRender(e.value.toString(), maxChars: 4000)}')
+          .join('\n');
     } catch (_) {
-      return argsJson;
+      return capForRender(argsJson, maxChars: 4000);
     }
   }
 
@@ -1955,7 +1960,10 @@ class _ToolApprovalBannerState extends State<ToolApprovalBanner> {
         label = label.replaceAll('{{$key}}', value.toString());
       });
     } catch (_) {}
-    return label.replaceAll(RegExp(r'\{\{.*?\}\}'), '').replaceAll('  ', ' ').trim();
+    return capForRender(
+      label.replaceAll(RegExp(r'\{\{.*?\}\}'), '').replaceAll('  ', ' ').trim(),
+      maxChars: 400,
+    );
   }
 
   void _decide(String toolCallId, bool approved) {

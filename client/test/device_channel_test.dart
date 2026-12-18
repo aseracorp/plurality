@@ -9,6 +9,7 @@ import 'package:plurality/api/client_identity.dart';
 import 'package:plurality/api/client_outbox.dart';
 import 'package:plurality/api/device_channel.dart';
 import 'package:plurality/auth/auth-service.dart';
+import 'package:plurality/utils/textsafe.dart';
 import 'package:plurality/utils/types.dart';
 
 /// The device channel (docs/device-channel.md) is the app-wide route that lets
@@ -530,6 +531,31 @@ void main() {
       expect(body['name'], 'shell_client__exec');
       expect(body['result'], 'shell stdout');
       expect(body['error'], '');
+    });
+
+    test('a huge result is capped before it is POSTed', () async {
+      // The crash this bounds: an MCP reply or a shell result echoing a
+      // 186 KB attachment POSTs verbatim, the server stores it and broadcasts
+      // it back into the chat's text layout, and on Windows that payload
+      // aborts the process (0xc0000409 in flutter_windows.dll). The bound is
+      // applied here, at the wire, so no viewer ever receives the giant body.
+      channel.start();
+      await settle();
+      transport.calls.clear();
+      executors.shellResult = 'x' * (transportCapChars * 2);
+
+      await channel.processFrame(
+        DeviceToolFrame.fromStatusEvent(_deviceFrame())!,
+      );
+
+      final body = transport.last('chat/device-tool-result/req_1')!.body!;
+      final result = body['result'] as String;
+      expect(result.length, lessThanOrEqualTo(transportCapChars + 80),
+          reason: 'the payload leaving the device is bounded');
+      expect(result, contains('truncated'),
+          reason: 'the model must see that the output was cut');
+      expect(result, startsWith('xxxx'),
+          reason: 'the head carries the real output');
     });
 
     test('a tool the claim does not advertise is refused, with an error result and no execution', () async {
