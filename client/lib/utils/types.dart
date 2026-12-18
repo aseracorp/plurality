@@ -1,3 +1,4 @@
+import 'textsafe.dart';
 import 'dart:convert';
 import 'package:hive_ce/hive.dart';
 import 'package:plurality/api/mini-apps.dart';
@@ -285,6 +286,12 @@ class Message {
     );
   }
 
+  /// A device/server tool result. [result] is bounded: this is the single
+  /// choke point every chat-path tool result passes through, and an unbounded
+  /// MCP reply or 200 KB file read is stored, POSTed and broadcast back into
+  /// the chat's text layout. On Windows that payload kills the process
+  /// (0xc0000409 in flutter_windows.dll), so it is capped here once, for every
+  /// caller.
   factory Message.toolResult({
     required String toolCallId,
     required String name,
@@ -294,7 +301,7 @@ class Message {
       role: 'tool',
       toolCallId: toolCallId,
       name: name,
-      content: [ContentPart(type: 'text', text: result)],
+      content: [ContentPart(type: 'text', text: capForTransport(result))],
     );
   }
 

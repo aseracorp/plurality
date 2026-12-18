@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+
+import '../../utils/textsafe.dart';
 import 'package:flutter/services.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:share_plus/share_plus.dart';
@@ -161,8 +163,13 @@ class TextPreviewComponent extends StatelessWidget {
                 ),
                 padding: const EdgeInsets.all(16.0),
                 child: SingleChildScrollView(
+                  // Attachment content is up to the server's attachment size
+                  // (hundreds of KB). One SelectableText over it is exactly
+                  // the native text-layout load that crashes the Windows
+                  // client; the modal shows a bounded view, copy/save below
+                  // still hand over the full text.
                   child: SelectableText(
-                    content,
+                    capForRender(content),
                     style: TextStyle(
                       fontSize: 14.0,
                       color: isDarkMode ? Colors.white : Colors.black,

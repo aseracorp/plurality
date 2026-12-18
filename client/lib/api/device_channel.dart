@@ -1061,10 +1061,16 @@ class DeviceChannel {
     _inFlight.remove(frame.requestId);
     _maybeStopElapsedTicker();
 
+    // Bound the payload before it leaves the device. An MCP `tools/call`
+    // reply or a large `fs_read` can be hundreds of KB; the server stores it
+    // and broadcasts it back into the chat's text layout, and on Windows
+    // exactly that payload kills the process (0xc0000409 in
+    // flutter_windows.dll). Truncating here is the only place that stops it
+    // before the round trip, and the banner tells the model it was cut.
     final payload = buildResultPayload(
       toolCallId: frame.toolCallId,
       name: frame.name,
-      result: result,
+      result: capForTransport(result),
       error: error,
     );
     await _postResult(frame.requestId, frame.conversationId, payload);

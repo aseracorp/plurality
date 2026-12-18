@@ -82,3 +82,80 @@ bool isWellFormedUtf16(String s) {
   }
   return true;
 }
+
+/// Char bound on text handed to the native text layout, with head/tail kept.
+///
+/// The Windows client (2.0.10.25, nb03) dies inside flutter_windows.dll with
+/// `0xc0000409` at a constant offset (`0xf53818`, in `.text`) — a stack-buffer
+/// overrun in the engine's text layout. Eighteen identical events over three
+/// days, every one right after a device tool call whose payload was tens to
+/// hundreds of KB (`fs_write` with a 40 KB `content`, `shell_exec` echoing a
+/// 186 KB attachment, MCP results, and the chat rendering them). The engine
+/// DLL is stripped and ships no PDB, so the exact frame cannot be named; what
+/// we control is how much text reaches it.
+///
+/// Rendering a 180 KB tool result as one `SelectableText` is not a feature:
+/// the layout is unscrollable, invisible in practice, and it is the one input
+/// that scales with untrusted payload size. Keep the informative ends and say
+/// what was cut.
+const int renderCapChars = 8000;
+
+/// [s] limited to at most [maxChars] characters, keeping head and tail, with a
+/// banner naming how much was dropped. Strings within the bound are returned
+/// unchanged, so normal tool calls render exactly as before.
+String capForRender(String s, {int maxChars = renderCapChars}) {
+  if (maxChars <= 0 || s.length <= maxChars) return s;
+  final keep = _keepBudget(maxChars, 40);
+  final head = keep ~/ 2;
+  final tail = keep - head;
+  final dropped = s.length - keep;
+  return '${_cutHead(s, head)}\n\n… $dropped Zeichen gekürzt …\n\n'
+      '${_cutTail(s, tail)}';
+}
+
+/// Char bound on a device tool result POSTed to the server, head/tail kept.
+///
+/// The result string is what the LLM reads, so it stays generous — but it must
+/// be bounded: an unbounded MCP `tools/call` reply or a 200 KB `fs_read`
+/// travels to the server, is stored as a message row, and is broadcast back to
+/// every viewer of the conversation, i.e. straight into the native text layout
+/// that crashes on payloads this size. Same shape as the server's own tool
+/// result bound, so a device call is not privileged over a server one.
+const int transportCapChars = 60000;
+
+/// [s] limited to at most [maxChars] characters, head and tail kept, with a
+/// banner naming the dropped size. Untouched below the bound.
+String capForTransport(String s, {int maxChars = transportCapChars}) {
+  if (maxChars <= 0 || s.length <= maxChars) return s;
+  final keep = _keepBudget(maxChars, 60);
+  final head = (keep * 2) ~/ 3;
+  final tail = keep - head;
+  final dropped = s.length - keep;
+  return '${_cutHead(s, head)}\n\n… $dropped chars truncated '
+      '(result capped at $maxChars) …\n\n${_cutTail(s, tail)}';
+}
+
+/// Char bound on a chat bubble's markdown body. Larger than [renderCapChars]
+/// (a real long answer should render whole), far below what the native layout
+/// is asked to lay out in one sliver.
+const int messageRenderCapChars = 60000;
+
+/// [maxChars] minus the [banner] allowance, never below 1 — a caller may pass
+/// a tiny bound, and `substring` on a negative length throws.
+int _keepBudget(int maxChars, int banner) =>
+    maxChars > banner ? maxChars - banner : maxChars;
+
+/// Head of [s], [n] code units, snapped back to a grapheme boundary so a cut
+/// cannot leave a lone surrogate (the engine rejects that text).
+String _cutHead(String s, int n) {
+  if (n >= s.length) return s;
+  final cut = s.characters.take(n).string;
+  return isWellFormedUtf16(cut) ? cut : headGraphemes(s, n - 1);
+}
+
+/// Tail of [s], [n] code units, snapped to a grapheme boundary.
+String _cutTail(String s, int n) {
+  if (n >= s.length) return s;
+  final cut = s.characters.takeLast(n).string;
+  return isWellFormedUtf16(cut) ? cut : tailGraphemes(s, n - 1);
+}
